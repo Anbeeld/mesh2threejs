@@ -54,7 +54,7 @@ function splitContractGatesByPhase(profile: ProfileId, report: GateReport): Reco
   return result;
 }
 
-function phaseGeometryHashes(profile: ProfileId, snapshot: ReturnType<typeof snapshotScene>, subjectContract?: GenericSubjectContract, candidateSourceHash?: string): Record<string, string> {
+function phaseGeometryHashes(profile: ProfileId, snapshot: ReturnType<typeof snapshotScene>, oracle: ReturnType<typeof snapshotScene>, subjectContract?: GenericSubjectContract, candidateSourceHash?: string): Record<string, string> {
   const ids = Object.values(snapshot.components);
   const matching = (predicate: (id: string, role?: string) => boolean): ReadonlySet<string> => new Set(ids.filter((component) => predicate(component.id, component.role)).map((component) => component.id));
   if (profile === "tank") {
@@ -75,11 +75,19 @@ function phaseGeometryHashes(profile: ProfileId, snapshot: ReturnType<typeof sna
     return new Set((declared?.length ? ids.filter((component) => declared.includes(component.id)) : ids.filter(fallback)).map((component) => component.id));
   };
   const genericSemantics = getProfileContract("generic").semantics;
+  const identityIds = new Set(owned("identity-features", (component) => component.critical || component.role === "identity-feature"));
+  for (const component of ids) {
+    const reference = oracle.components[component.id];
+    if (reference?.critical || reference?.role === "identity-feature" || genericSemantics.critical.includes(component.id) ||
+      subjectContract?.criticalSemantics?.includes(component.id) || subjectContract?.landmarks?.some((item) => item.semanticId === component.id) ||
+      subjectContract?.repeats?.some((item) => item.role === component.role || item.role === reference?.role) ||
+      subjectContract?.sections?.length) identityIds.add(component.id);
+  }
   const attachmentsGeometry = fingerprintSnapshot(snapshot, owned("attachments", (component) => genericSemantics.optional.includes(component.id) || Boolean(component.parentSemanticId) || component.role === "attachment"), { includeMaterials: false });
   return {
     "primary-mass": fingerprintSnapshot(snapshot, owned("primary-mass", (component) => genericSemantics.required.includes(component.id) || component.role === "primary-mass"), { includeMaterials: false }),
     attachments: candidateSourceHash && subjectContract?.articulation?.length ? sha256(canonicalJson({ geometryHash: attachmentsGeometry, candidateSourceHash, articulation: subjectContract.articulation })) : attachmentsGeometry,
-    "identity-features": fingerprintSnapshot(snapshot, owned("identity-features", (component) => component.critical || component.role === "identity-feature"), { includeMaterials: false }),
+    "identity-features": fingerprintSnapshot(snapshot, identityIds, { includeMaterials: false }),
     "style-complexity": fingerprintSnapshot(snapshot),
     "visual-review": fingerprintSnapshot(snapshot),
   };
@@ -106,7 +114,7 @@ function rowsForPhases(profile: ProfileId, rows: GateRow[], phases: ReadonlySet<
     .filter((gate) => phases.has(gate.phase))
     .flatMap((gate) => {
       const binding = RUNTIME_GATE_BINDINGS[gate.code];
-      return binding?.source === "deterministic" ? [...(binding.exact ?? []), ...(binding.prefixes ?? [])] : [];
+      return binding?.source === "deterministic" ? [...(binding.exact ?? []), ...(binding.prefixes ?? []), ...(binding.predicatePrefixes ?? [])] : [];
     });
   if (!patterns.length) return [];
   return rows.filter((row) => patterns.some((pattern) => row.code === pattern || row.code.startsWith(pattern)));
@@ -144,7 +152,7 @@ function evaluateSnapshots(input: EvaluateCandidateInput, oracleSnapshot: Return
     deterministic: scopedDeterministic, style, contractGates,
     phaseGates: splitContractGatesByPhase(input.profile, contractGates),
     passed: scopedDeterministic.passed && style.passed && contractGates.passed,
-    phaseGeometryHashes: phaseGeometryHashes(input.profile, candidateSnapshot, input.subjectContract, input.candidateSourceHash),
+    phaseGeometryHashes: phaseGeometryHashes(input.profile, candidateSnapshot, oracleSnapshot, input.subjectContract, input.candidateSourceHash),
   };
 }
 

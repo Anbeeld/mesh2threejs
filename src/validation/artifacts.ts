@@ -42,9 +42,11 @@ export async function validateRepositoryArtifacts(root: string): Promise<Artifac
   try {
     const schema = await jsonFile(join(base, "styles", "SCHEMA.json"));
     const validate = new Ajv2020({ strict: true, allErrors: true }).compile(schema as AnySchema);
-    const preset = await jsonFile(join(base, "styles", "low-poly-faithful.json"));
-    if (!validate(preset)) errors.push(`low-poly-faithful.json: ${JSON.stringify(validate.errors)}`);
-    validated += 2;
+    validated += 1;
+    for (const file of ["low-poly-faithful.json", "source-faithful.json"]) {
+      if (!validate(await jsonFile(join(base, "styles", file)))) errors.push(`${file}: ${JSON.stringify(validate.errors)}`);
+      validated += 1;
+    }
   } catch (error) {
     errors.push(`style artifacts: ${String(error)}`);
   }

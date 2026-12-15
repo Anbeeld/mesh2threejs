@@ -1,8 +1,9 @@
 import { access, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { PNG } from "pngjs";
 import { describe, expect, test } from "vitest";
-import { runCli, viewerStatus } from "../src/index.js";
+import { runCli, sha256, viewerStatus, type ComparisonBoardArtifact, type WorkspaceRenderManifest } from "../src/index.js";
 
 function minimalGlb(): Buffer {
   const positions = new Float32Array([
@@ -81,9 +82,49 @@ describe("user-review handoff capture", () => {
     expect(await exists(resolve(root, handoffA.capture.manifest))).toBe(true);
     for (const board of handoffA.capture.boards) expect(await exists(resolve(root, board))).toBe(true);
     expect(await exists(resolve(root, handoffA.capture.turntable))).toBe(true);
-    const manifestA = JSON.parse(await readFile(resolve(root, handoffA.capture.manifest), "utf8")) as { candidateHash: string };
+    const manifestA = JSON.parse(await readFile(resolve(root, handoffA.capture.manifest), "utf8")) as WorkspaceRenderManifest;
     expect(manifestA.candidateHash).toBe(handoffA.candidateHash);
+    expect(manifestA.comparisonBoards.map((board) => board.path)).toEqual(handoffA.capture.boards);
+    expect(manifestA.comparisonBoards.map((board) => board.cameraId)).toEqual(["side", "front", "plan"]);
+    for (const board of manifestA.comparisonBoards) {
+      const bytes = await readFile(resolve(root, board.path));
+      expect(sha256(bytes)).toBe(board.sha256);
+      const png = PNG.sync.read(bytes);
+      expect(png.width).toBe(3 * manifestA.frame.width);
+      expect(png.height).toBeGreaterThan(manifestA.frame.height);
+      expect(board.metrics.tolerance).toBe(manifestA.frame.orthographicHeight / (manifestA.frame.height - 1));
+      const { width, height } = manifestA.frame;
+      const band = (png.height - height) / 2;
+      const counts = new Map<number, number>();
+      for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+        const color = png.data.readUInt32BE(((y + band) * png.width + 2 * width + x) * 4);
+        counts.set(color, (counts.get(color) ?? 0) + 1);
+      }
+      const pixels = board.metrics.pixels;
+      expect(pixels).toMatchObject({
+        missing: counts.get(0x41c5ffff) ?? 0, excess: counts.get(0xff8042ff) ?? 0,
+        shared: counts.get(0xaab7c0ff) ?? 0, depth: counts.get(0xfddc55ff) ?? 0,
+        background: counts.get(0x151b20ff) ?? 0,
+      });
+      expect(pixels.union + pixels.background).toBe(width * height);
+      expect(pixels.intersection).toBe(pixels.depth + pixels.shared);
+      if (board.path.endsWith("front-comparison.png")) {
+        const center = ((png.height / 2) * png.width + manifestA.frame.width * 2.5) * 4;
+        expect([...png.data.subarray(center, center + 4)]).toEqual([170, 183, 192, 255]);
+      } else {
+        // An edge-on plane has no jointly visible pixels to compare.
+        expect(board.metrics).toMatchObject({
+          pixels: { union: 0 }, silhouetteIou: 1, depthMismatchFractionOfIntersection: null,
+          depthMaeObjectUnits: null, depthMaxObjectUnits: null,
+        });
+      }
+    }
     expect(handoffA.viewer.status).toBe("not-running");
+    expect(await runCli(["render", root, "--quick"], sink)).toBe(0);
+    const quick = JSON.parse(await readFile(resolve(root, lastJson().manifest as string), "utf8")) as { boards: ComparisonBoardArtifact[] };
+    expect(quick.boards.map((board) => board.cameraId)).toEqual(["side", "front", "plan", "perspective"]);
+    expect(quick.boards.slice(0, 3).map((board) => board.metrics)).toEqual(manifestA.comparisonBoards.map((board) => board.metrics));
+    expect(quick.boards[3]!.metrics.tolerance).toEqual({ perOracleDepth: 2 * Math.tan(35 * Math.PI / 360) / (manifestA.frame.height - 1) });
 
     // Change the candidate, re-gate, and hand off again: a brand-new run must appear.
     await writeFile(join(root, "model", "model.mjs"), MODEL_B);

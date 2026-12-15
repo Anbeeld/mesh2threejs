@@ -3,6 +3,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { canonicalJson, sha256 } from "./hashing.js";
 import { getProfileContract } from "./contracts.js";
 import type { DerivedBinding } from "./state.js";
+import type { ResumedWorkspace } from "./workspace.js";
 import type { ProfileId } from "../types.js";
 
 const DERIVED_OPERATORS = new Set(["mesh-simplify", "radial-fit", "course-regenerate", "axis-fit"]);
@@ -398,6 +399,26 @@ export async function verifyDerivedLineage(input: {
       throw new Error(`derived lineage violation: repair spec ${repair.path} is unbound or stale; rerun derive`);
     }
   }
+}
+
+/** Ungated diagnostics must describe the active seed and its current repair inputs. */
+export async function activeSeedDiagnostics(workspace: ResumedWorkspace, trustedModules: ReadonlyMap<string, TrustedGeneratedModule>) {
+  const { activePhase, authorshipMode, candidateHash, derivedBindings } = workspace.state;
+  const key = `${GENERATED_DIRECTORY}/${activePhase}.mjs`;
+  const binding = derivedBindings[key];
+  if (authorshipMode !== "derived" || candidateHash !== null || !binding) return null;
+  await verifyDerivedLineage({
+    workspaceRoot: workspace.root, modelEntryPath: workspace.resolved.model, profile: workspace.project.profile,
+    authorshipMode, derivedBindings, trustedModules,
+  });
+  const status = trustedModules.get(resolve(workspace.root, key))?.manifest.recipe?.status;
+  if (status !== "seed-diagnostic-overbudget" && status !== "seed-retained-failing") return null;
+  for (const { manifest } of trustedModules.values()) {
+    if (manifest.repairSpecHash && !await fileExists(resolve(workspace.root, REPAIRS_DIRECTORY, `${manifest.phase}.json`))) {
+      throw new Error("a compiled repair was removed; rerun derive before inspecting seed diagnostics");
+    }
+  }
+  return { source: "derive" as const, workorders: (binding.workorders ?? []).filter((item) => item.phase === activePhase) };
 }
 
 /** Binds a validated declarative repair spec into the durable derivation bindings. */

@@ -114,14 +114,32 @@ function geometrySegments(geometry: THREE.BufferGeometry): number[] {
     .filter((value): value is number => typeof value === "number" && Number.isInteger(value) && value >= 3);
 }
 
-function intrinsicallyFaceted(geometry: THREE.BufferGeometry): boolean {
-  if (/(?:Box|Plane|Polyhedron|Edges|Shape)/u.test(geometry.type)) return true;
+// Only the trusted scene decoder restores this evidence. A candidate-supplied
+// flag in userData or constructor options must never override its actual curves.
+export const serializedLinearExtrusion = Symbol("serializedLinearExtrusion");
+
+export function isLinearExtrusion(geometry: THREE.BufferGeometry & { [serializedLinearExtrusion]?: true }): boolean {
   if (geometry.type !== "ExtrudeGeometry") return false;
+  if (geometry[serializedLinearExtrusion] === true) return true;
   const parameters = (geometry as THREE.BufferGeometry & { parameters?: { shapes?: THREE.Shape | THREE.Shape[]; options?: { bevelEnabled?: boolean } } }).parameters;
   if (!parameters?.shapes || parameters.options?.bevelEnabled !== false) return false;
   const shapes = Array.isArray(parameters.shapes) ? parameters.shapes : [parameters.shapes];
-  const curves = shapes.flatMap((shape) => [shape, ...shape.holes].flatMap((path) => path.curves));
-  return curves.length > 0 && curves.every((curve) => curve.type === "LineCurve");
+  let hasLine = false;
+  for (const shape of shapes) {
+    for (const path of [shape, ...shape.holes]) {
+      for (const curve of path.curves) {
+        if (curve.type !== "LineCurve") return false;
+        hasLine = true;
+      }
+    }
+  }
+  return hasLine;
+}
+
+function assertComponentKey(id: string): void {
+  if (Object.hasOwn(Object.prototype, id) || id === "prototype") {
+    throw new Error(`reserved semantic ID "${id}": rename it in the semantic mapping or candidate`);
+  }
 }
 
 function writeTransformedPoint(attribute: THREE.BufferAttribute | THREE.InterleavedBufferAttribute, index: number, matrix: THREE.Matrix4, target: Float64Array, offset: number, bounds: Bounds3): void {
@@ -156,6 +174,7 @@ export function snapshotScene(root: THREE.Object3D): SceneSnapshot {
     if (!semanticId) return;
     // Non-subject geometry must not appear as a component stub either.
     if (isNonSubjectMesh(object)) return;
+    assertComponentKey(semanticId);
     const previous = semanticOwners.get(semanticId);
     if (previous && previous !== object) throw new Error(`ambiguous duplicate semantic id: ${semanticId}`);
     semanticOwners.set(semanticId, object);
@@ -173,6 +192,7 @@ export function snapshotScene(root: THREE.Object3D): SceneSnapshot {
     const index = mesh.geometry.index;
     const triangleCount = index ? Math.floor(index.count / 3) : Math.floor(position.count / 3);
     const owner = semanticOwner(mesh);
+    assertComponentKey(owner.id); // Also guard the mesh-name fallback.
     entries.push({ mesh, position, index, triangleCount, owner });
     componentCounts.set(owner.id, (componentCounts.get(owner.id) ?? 0) + triangleCount);
   });
@@ -217,6 +237,11 @@ export function snapshotScene(root: THREE.Object3D): SceneSnapshot {
   for (const entry of entries) {
     const component = componentDrafts.get(entry.owner.id)!;
     const segments = geometrySegments(entry.mesh.geometry);
+    const faceted = /(?:Box|Plane|Polyhedron|Edges|Shape)/u.test(entry.mesh.geometry.type) || isLinearExtrusion(entry.mesh.geometry);
+    // Three flips the front-face convention for reflected meshes. Bake that flip
+    // into world-space winding before computing normals or deriving identity meshes.
+    // A single semantic can contain both reflected and unreflected descendants.
+    const reflected = entry.mesh.matrixWorld.determinantAffine() < 0;
     const uniformMaterial = entry.mesh.geometry.groups.length === 0 && !Array.isArray(entry.mesh.material) ? materialRecord(entry.mesh, 0, stableMaterialId) : undefined;
     component.representation.segmentCounts.push(...segments.filter((value) => !component.representation.segmentCounts.includes(value)));
     for (let triangleIndex = 0; triangleIndex < entry.triangleCount; triangleIndex += 1) {
@@ -225,13 +250,13 @@ export function snapshotScene(root: THREE.Object3D): SceneSnapshot {
         : [triangleIndex * 3, triangleIndex * 3 + 1, triangleIndex * 3 + 2];
       const positionOffset = outputTriangle * 9;
       writeTransformedPoint(entry.position, indices[0]!, entry.mesh.matrixWorld, positions, positionOffset, component.bounds);
-      writeTransformedPoint(entry.position, indices[1]!, entry.mesh.matrixWorld, positions, positionOffset + 3, component.bounds);
-      writeTransformedPoint(entry.position, indices[2]!, entry.mesh.matrixWorld, positions, positionOffset + 6, component.bounds);
+      writeTransformedPoint(entry.position, indices[reflected ? 2 : 1]!, entry.mesh.matrixWorld, positions, positionOffset + 3, component.bounds);
+      writeTransformedPoint(entry.position, indices[reflected ? 1 : 2]!, entry.mesh.matrixWorld, positions, positionOffset + 6, component.bounds);
       writeFaceNormal(positions, positionOffset, normals, outputTriangle * 3);
       const material = uniformMaterial ?? materialRecord(entry.mesh, triangleIndex, stableMaterialId);
       let materialIndex = materialIndexById.get(material.id);
       if (materialIndex === undefined) { materialIndex = materialIds.length; materialIndexById.set(material.id, materialIndex); materialIds.push(material.id); }
-      component.representation.flatOrFaceted &&= material.flatShaded || intrinsicallyFaceted(entry.mesh.geometry) || segments.length > 0;
+      component.representation.flatOrFaceted &&= material.flatShaded || faceted || segments.length > 0;
       component.representation.simplePbr &&= material.simplePbr;
       component.representation.generatedOrNoTextures &&= material.generatedOrNoTexture;
       if (!component.representation.colors.includes(material.color)) component.representation.colors.push(material.color);

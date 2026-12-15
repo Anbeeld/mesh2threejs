@@ -6,11 +6,13 @@ description: Route, initialize, and resume a live-oracle procedural Three.js rec
 # Reconstruct
 
 1. Read root `SKILL.md`, then hydrate the workspace `project.json` and `.mesh2threejs/state.json`.
-2. Resolve mode first: a workspace whose state carries `mirrorOfRun` is bound to a trusted run - every operation goes through the broker operation API (`probe`, `onboard-oracle`, `register`, `derive`, `gate`, `lock`, ...); raw CLI mutations are refused there. If no workspace exists and the host can pin goal + oracle, prefer trusted intake (`create-workspace-run` through the broker admin channel); otherwise route with `mesh2threejs route`, initialize it, and record the selected profile/style as decisions.
+2. Resolve mode first. A workspace whose state carries `mirrorOfRun` is bound to a trusted run. Every operation goes through the broker operation API. Raw CLI mutations are refused there. For a new workspace, first establish the request and profile below.
 3. Choose `tank` only for explicit or unmistakable tanks/tracked armored vehicles. Use `generic` otherwise.
-4. Follow `determineNextAction(state)` and load only the resulting role skill. After registration, build hull → pass + lock before intentionally moving to turret; pending-phase scores are not a to-do list.
-5. After the smallest complete first candidate for each major phase, render phase-isolated front/side/top + perspective, and answer: does this read as the same major hard-surface structure? If no, rebuild representation before numeric tuning.
-6. Never build from memory or declare completion outside `finalize`.
+4. At intake, bind one [geometry request](../../docs/oracle-fidelity.md) if specified. Prefer trusted intake when the host can pin goal and oracle. Broker admin `create-workspace-run` accepts `fidelity: "source"` for mapped rigid generic derived geometry or `triangleBudget` for a positive whole-model ceiling. In development, route with `mesh2threejs route`, then use `init` with `--fidelity source` or `--triangle-budget N` as applicable. Check the effective ceiling. Report unsupported combinations before building. Never reinterpret an exact request as low-poly automatically.
+5. For mapped rigid generic derived models, pin additional critical features with `criticalSemantics` at trusted intake. In development use one comma-separated `--critical-semantics handle,rim` option or a separate `--subject-contract` file. Verify their node mappings and the `primary` geometry during onboarding.
+6. Follow `determineNextAction(state)` and load only the resulting role skill. After registration is locked, derive mapped rigid generic geometry once at `primary-mass` in derived mode. For specialized tank construction, build and lock the current phase before moving to the next.
+7. Inspect the first complete phase candidate in front, side, plan and perspective. Compare overlap bands, local widths, slopes and attachment points against the registered oracle before numeric tuning.
+8. Never build from memory or declare completion outside `finalize`.
 
 Do not import the oracle into candidate source. Do not let repair wording authorize candidate edits or review wording authorize mutation.
 

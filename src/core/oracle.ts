@@ -2,6 +2,8 @@ import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, win32 } from "node:path";
 import * as THREE from "three";
 import { canonicalJson, sha256 } from "./hashing.js";
+import { getProfileContract } from "./contracts.js";
+import { isNonSubject } from "./disposition.js";
 import { validateOracleManifest } from "./schema.js";
 import type { Bounds3, Point3 } from "../types.js";
 
@@ -1078,6 +1080,7 @@ export interface RegistrationEvidence {
   schemaVersion: 1;
   kind: "oracle-registration";
   passed: boolean;
+  missingCriticalSemantics?: string[];
   rows: Array<{ code: string; passed: boolean; expected: string | number; actual: string | number }>;
 }
 
@@ -1170,6 +1173,8 @@ export interface RegistrationOptions {
    * never required to satisfy tank conventions. Defaults to "generic".
    */
   profile?: "tank" | "generic";
+  /** Additional intake anchors, checked alongside the profile's critical geometry. */
+  criticalSemantics?: readonly string[];
   /**
    * Structured scale authority admitted at onboarding. When a dimension anchor is declared,
    * registration mechanically verifies the actual prepared scale against it, so two agents
@@ -1205,6 +1210,28 @@ export function verifyOracleRegistration(root: THREE.Object3D, expected: Registr
     ...expected.requiredPivots.map((pivot) => ({ code: `registration.pivot.${pivot}`, passed: names.has(pivot) || pivots.has(pivot), expected: "present", actual: names.has(pivot) || pivots.has(pivot) ? "present" : "missing" })),
   ];
   const failRow = (code: string, reason: string): void => { rows.push({ code, passed: false, expected: "mechanically proven", actual: `manual-map-required: ${reason}` }); };
+
+  const missingCriticalSemantics: string[] = [];
+  if (options.criticalSemantics) {
+    const anchors = new Set([...(options.profile ? getProfileContract(options.profile).semantics.critical : []), ...options.criticalSemantics]);
+    // Display names and empty markers are not mapped geometry. Only the nearest
+    // mapped mesh or group owns the triangles for an intake anchor.
+    const owners = new Set<string>();
+    root.traverse((object) => {
+      const mesh = object as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.visible || isNonSubject(mesh)) return;
+      const position = mesh.geometry?.getAttribute("position");
+      if (!position || (mesh.geometry.index?.count ?? position.count) < 3) return;
+      let owner: THREE.Object3D | null = mesh;
+      while (owner && !owner.userData.semanticId) owner = owner.parent;
+      if (owner) owners.add(owner.userData.semanticId);
+    });
+    for (const id of anchors) {
+      const mapped = owners.has(id);
+      rows.push({ code: `registration.critical.${id}`, passed: mapped, expected: "mapped geometry", actual: mapped ? "mapped geometry" : "missing" });
+      if (!mapped) missingCriticalSemantics.push(id);
+    }
+  }
 
   if (isTank) {
     const wheels = components.filter((component) => component.role === "road-wheel" || component.role === "sprocket" || component.role === "idler");
@@ -1273,7 +1300,7 @@ export function verifyOracleRegistration(root: THREE.Object3D, expected: Registr
   const scaleAuthorityRow = options.scaleAuthority ? verifyScaleAuthorityRow(components, options.scaleAuthority) : null;
   if (scaleAuthorityRow) rows.push(scaleAuthorityRow);
 
-  return { schemaVersion: 1, kind: "oracle-registration", passed: rows.every((row) => row.passed), rows };
+  return { schemaVersion: 1, kind: "oracle-registration", passed: rows.every((row) => row.passed), rows, ...(missingCriticalSemantics.length ? { missingCriticalSemantics } : {}) };
 
 }
 

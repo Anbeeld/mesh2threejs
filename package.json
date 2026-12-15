@@ -46,7 +46,7 @@
     "benchmark:stress": "tsx benchmarks/hard-surface-stress.bench.ts",
     "benchmark:heavy": "node benchmarks/run-rss.mjs",
     "validate": "npm run validate:development",
-    "validate:development": "npm run check && npm run test:coverage && npm run build && npm run validate:artifacts",
+    "validate:development": "npm run check && npm run build && npm run test:coverage && npm run validate:artifacts",
     "ci": "npm run validate:development && npm run test:e2e && npm run test:installed-package && npm run test:installed-lifecycle && npm run test:installed-lifecycle:negative && npm pack --dry-run",
     "validate:artifacts": "node dist/validation/artifacts.js",
     "test:e2e": "node dist/validation/e2e.js",

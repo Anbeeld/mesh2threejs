@@ -1,7 +1,7 @@
 import { canonicalJson, sha256 } from "./hashing.js";
 import type { AuthorshipMode, CertificationLevel, ConstructionMode, ProfileId } from "../types.js";
 import { effectiveConstructionMode, isConstructionMode } from "./construction-mode.js";
-import type { ProjectManifest, ReferenceIndex } from "./workspace.js";
+import { fidelityRequest, type FidelityRequest, type ProjectManifest, type ReferenceIndex } from "./workspace.js";
 
 /**
  * Reconstruction policy bound at trusted-run creation. The builder never chooses these
@@ -9,7 +9,7 @@ import type { ProjectManifest, ReferenceIndex } from "./workspace.js";
  * validated against them. `geometryAuthority` is constant for v1: the prepared oracle
  * is the only geometry authority.
  */
-export interface RunPolicy {
+export interface RunPolicy extends FidelityRequest {
   profile: ProfileId;
   /**
    * Construction architecture (stylized-authored design §5). Optional for legacy policy
@@ -64,11 +64,12 @@ export function projectPolicyIdentity(project: ProjectManifest, references: Refe
     authorshipMode: project.authorshipMode ?? "independent",
     // Legacy policy records stay byte-identical: the field participates only when declared.
     ...(project.constructionMode ? { constructionMode: project.constructionMode } : {}),
+    ...fidelityRequest(project),
     geometryAuthority: "prepared-oracle",
     oracleReference: oracleRecord ? { path: oracleRecord.operationalPath, sha256: oracleRecord.sha256 } : null,
     subjectContractHash: project.subjectContract
       ? references.records.find((record) => record.kind === "document" && record.operationalPath === project.subjectContract)?.sha256 ?? null
-      : null,
+      : project.criticalSemantics ? sha256(canonicalJson({ criticalSemantics: project.criticalSemantics })) : null,
     goal: project.goal,
   };
 }
@@ -101,6 +102,11 @@ export function validatePolicyCreation(policy: RunPolicy, decisions: PolicyDecis
   if (defaults.hasOracle && policy.geometryAuthority !== "prepared-oracle") {
     throw new Error("a 3D-oracle run always uses the prepared oracle as geometry authority");
   }
+  for (const [field, value] of Object.entries(fidelityRequest(policy))) {
+    if (!decisions.some(d => d.field === field && canonicalJson(d.value) === canonicalJson(value) && (d.source === "user-policy" || d.source === "administrative"))) {
+      throw new Error(`${field} requires a matching user or administrative decision`);
+    }
+  }
   for (const decision of decisions) {
     if (decision.source === "safe-default" && seen.has(decision.field)) continue;
   }
@@ -122,12 +128,18 @@ export function computeSafeDefaultPolicy(input: {
   routedProfile: ProfileId;
   defaultStyle: string;
   defaultCertification: CertificationLevel;
+  trustedRequest?: FidelityRequest;
 }): { policy: RunPolicy; decisions: PolicyDecision[] } | { blocked: "POLICY_APPROVAL_REQUIRED"; conflicts: string[] } {
   const { project, references, routedProfile } = input;
   const expectedAuthorship: AuthorshipMode = project.oracle ? "derived" : "independent";
   const conflicts: string[] = [];
+  const request = fidelityRequest(input.trustedRequest ?? {});
+  if (canonicalJson(request) !== canonicalJson(fidelityRequest(project))) {
+    conflicts.push("project fidelity, triangleBudget and criticalSemantics must match the trusted intake request");
+  }
   if (project.profile !== routedProfile) conflicts.push(`project profile ${project.profile} differs from the trusted router result ${routedProfile}`);
-  if (project.style && project.style !== input.defaultStyle) conflicts.push(`project style ${project.style} is not the package default`);
+  const selectedStyle = request.fidelity === "source" ? "source-faithful" : input.defaultStyle;
+  if (project.style && project.style !== selectedStyle) conflicts.push(`project style ${project.style} is not the package default for this request`);
   if (project.certification && project.certification !== input.defaultCertification) conflicts.push(`project certification ${project.certification} is not the package default`);
   if (project.authorshipMode && project.authorshipMode !== expectedAuthorship) conflicts.push(`project authorshipMode ${project.authorshipMode} is not the safe default for this subject`);
   const declaredMode = project.constructionMode;
@@ -143,6 +155,16 @@ export function computeSafeDefaultPolicy(input: {
   ];
   if (declaredMode) {
     decisions.push({ field: "constructionMode", value: declaredMode, source: "user-policy", reason: "declared in project.json at workspace creation" });
+  }
+  if (request.triangleBudget !== undefined) {
+    decisions.push({ field: "triangleBudget", value: request.triangleBudget, source: "user-policy", reason: "whole-model triangle ceiling requested at trusted intake" });
+  }
+  if (request.criticalSemantics) {
+    decisions.push({ field: "criticalSemantics", value: request.criticalSemantics, source: "user-policy", reason: "additional generic anchors requested at trusted intake" });
+  }
+  if (request.fidelity) {
+    decisions.push({ field: "fidelity", value: request.fidelity, source: "user-policy", reason: "preserve prepared geometry at trusted intake" });
+    decisions.push({ field: "style", value: selectedStyle, source: "trusted-router", reason: "source fidelity requires the source geometry contract" });
   }
   void effectiveConstructionMode;
   return { policy: identity, decisions };

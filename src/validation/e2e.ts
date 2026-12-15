@@ -4,7 +4,8 @@ import { join, resolve } from "node:path";
 import { analyticalGeneric, analyticalTank } from "../fixtures/analytical.js";
 import { evaluateCandidateWithPoses } from "../core/orchestration.js";
 import { awaitingVisualReview, createVisualReviewPacket } from "../core/review.js";
-import { createComparisonBoard, createTurntable, rasterizeCapture, standardRenderProfile, writeCapturePng } from "../core/render.js";
+import { createComparisonDepth, overlapBoard } from "../core/overlap.js";
+import { createTurntable, rasterizeCapture, standardRenderProfile, writeCapturePng } from "../core/render.js";
 import { snapshotScene } from "../core/geometry.js";
 import { auditCandidateModule, loadCandidateRuntime } from "../core/candidate.js";
 import { sha256 } from "../core/hashing.js";
@@ -31,14 +32,22 @@ async function main(): Promise<void> {
       const capturePaths: Array<{ path: string; pass: CapturePass }> = [];
       let boardPath = "";
       for (const pass of passes) {
-        const oracleFrame = rasterizeCapture(oracleSnapshot, profile, camera, pass);
-        const candidateFrame = rasterizeCapture(candidateSnapshot, profile, camera, pass);
+        const depth = pass === "beauty" ? createComparisonDepth(profile, camera) : undefined;
+        const oracleFrame = rasterizeCapture(oracleSnapshot, profile, camera, pass, depth?.oracle);
+        const candidateFrame = rasterizeCapture(candidateSnapshot, profile, camera, pass, depth?.candidate);
         const oraclePath = join(directory, item.id, `oracle-${pass}.png`);
         const candidatePath = join(directory, item.id, `candidate-${pass}.png`);
         await writeCapturePng(oraclePath, oracleFrame);
         await writeCapturePng(candidatePath, candidateFrame);
         capturePaths.push({ path: oraclePath, pass }, { path: candidatePath, pass });
-        if (pass === "beauty") { boardPath = join(directory, item.id, "board.png"); await createComparisonBoard(boardPath, oracleFrame, candidateFrame); }
+        if (depth) {
+          boardPath = join(directory, item.id, "board.png");
+          const board = overlapBoard(oracleFrame, candidateFrame, depth);
+          if (board.width !== 3 * oracleFrame.width || board.height <= oracleFrame.height || !board.metrics.pixels.intersection) {
+            throw new Error(`${item.id} hero comparison requires three labeled panels with overlapping surfaces`);
+          }
+          await writeCapturePng(boardPath, board);
+        }
       }
       const turntable = await createTurntable(join(directory, item.id, "turntable"), candidateSnapshot, profile, { frames: 8 });
       const captures = await Promise.all(capturePaths.map(async (capture) => ({ path: capture.path, sha256: sha256(await readFile(capture.path)), pass: capture.pass, cameraId: "hero" })));

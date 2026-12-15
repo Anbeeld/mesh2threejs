@@ -19,7 +19,37 @@ import { optionalContractHash } from "./identity.js";
 export type ReferenceMode = "copy" | "external";
 export type ReferenceKind = "oracle" | "image" | "document";
 
-export interface ProjectManifest {
+export interface FidelityRequest {
+  /** Upper bound on the complete assembly, subject to the selected style's own limits. */
+  triangleBudget?: number;
+  /** Preserve the prepared rigid geometry at runtime position precision. */
+  fidelity?: "source";
+  /** Additional generic geometry anchors pinned by trusted intake. */
+  criticalSemantics?: string[];
+}
+
+export function fidelityRequest(input: FidelityRequest): FidelityRequest {
+  const request: FidelityRequest = {};
+  if (input.criticalSemantics !== undefined) {
+    const ids = input.criticalSemantics;
+    if (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length ||
+      ids.some(id => typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/u.test(id) || Object.hasOwn(Object.prototype, id) || id === "prototype")) {
+      throw new Error("criticalSemantics requires a nonempty list of unique safe semantic IDs");
+    }
+    request.criticalSemantics = [...ids];
+  }
+  if (input.fidelity !== undefined) {
+    if (input.fidelity !== "source") throw new Error("fidelity must be source");
+    if (input.triangleBudget !== undefined) throw new Error("source fidelity and triangleBudget are mutually exclusive");
+    request.fidelity = input.fidelity;
+  } else if (input.triangleBudget !== undefined) {
+    if (!Number.isSafeInteger(input.triangleBudget) || input.triangleBudget < 1) throw new Error("triangleBudget must be a positive safe integer");
+    request.triangleBudget = input.triangleBudget;
+  }
+  return request;
+}
+
+export interface ProjectManifest extends FidelityRequest {
   schemaVersion: 1;
   id: string;
   goal: string;
@@ -52,7 +82,7 @@ export interface ReferenceIndex {
   records: ReferenceRecord[];
 }
 
-export interface ProjectConfigurationIdentity {
+export interface ProjectConfigurationIdentity extends FidelityRequest {
   schemaVersion: 1;
   profile: ProfileId;
   style: string;
@@ -79,6 +109,7 @@ export function projectConfigurationIdentity(project: ProjectManifest, reference
     certification: project.certification,
     model: project.model,
     authorshipMode: project.authorshipMode ?? "independent",
+    ...fidelityRequest(project),
     ...(project.constructionMode ? { constructionMode: project.constructionMode } : {}),
     goal: project.goal,
     oracle: selected(project.oracle, "oracle"),
@@ -90,7 +121,7 @@ export function projectConfigurationHash(project: ProjectManifest, references: R
   return sha256(canonicalJson(projectConfigurationIdentity(project, references)));
 }
 
-export interface InitializeWorkspaceInput {
+export interface InitializeWorkspaceInput extends FidelityRequest {
   id: string;
   goal: string;
   profile: ProfileId;
@@ -221,6 +252,23 @@ async function readProject(path: string): Promise<ProjectManifest> {
   return value as ProjectManifest;
 }
 
+async function readSubjectContract(project: ProjectManifest, path?: string): Promise<GenericSubjectContract | undefined> {
+  if (project.criticalSemantics) return { criticalSemantics: project.criticalSemantics };
+  return path ? JSON.parse(await readFile(path, "utf8")) as GenericSubjectContract : undefined;
+}
+
+// Keep the package style hash stable. The additional user constraint is independently
+// bound by both the project configuration hash and the trusted run policy.
+async function loadProjectStyle(project: ProjectManifest) {
+  const style = await loadStyleContract(project.style);
+  if (project.triangleBudget !== undefined) {
+    const limits = style.contract.complexity;
+    limits.triangleMax = Math.min(limits.triangleMax, project.triangleBudget);
+    limits.triangleTarget = Math.min(limits.triangleTarget, limits.triangleMax);
+  }
+  return style;
+}
+
 async function referenceBytes(path: string): Promise<{ bytes: Buffer; hash: string }> {
   let info;
   try { info = await stat(path); } catch { throw new Error(`reference file is missing: ${path}`); }
@@ -269,7 +317,16 @@ async function planCopiedReference(
 // Scaffolds live with the derivation composition layer; re-exported for API compatibility.
 export { MODEL_SCAFFOLD, MODEL_DERIVED_SCAFFOLD } from "./derivation.js";
 
-export async function initializeWorkspace(directory: string, input: InitializeWorkspaceInput): Promise<{ root: string; layout: WorkspaceLayout; project: ProjectManifest; references: ReferenceIndex; directories: string[] }> {
+export async function initializeWorkspace(directory: string, input: InitializeWorkspaceInput): Promise<{ root: string; layout: WorkspaceLayout; project: ProjectManifest; references: ReferenceIndex; directories: string[]; effectiveTriangleMax?: number }> {
+  const request = fidelityRequest(input);
+  const styleId = input.style ?? (request.fidelity === "source" ? "source-faithful" : "low-poly-faithful");
+  if ((styleId === "source-faithful") !== (request.fidelity === "source")) throw new Error("source fidelity requires the source-faithful style and vice versa");
+  if (request.fidelity && (input.profile !== "generic" || input.authorshipMode === "independent" || input.constructionMode === "stylized-authored")) {
+    throw new Error("source fidelity requires a generic rigid model with derived authorship and derived-faithful construction");
+  }
+  if (request.criticalSemantics && (input.profile !== "generic" || input.authorshipMode === "independent" || input.constructionMode === "stylized-authored" || input.subjectContract !== undefined)) {
+    throw new Error("criticalSemantics requires a generic derived model without a separate subject contract");
+  }
   const resolver = createWorkspaceResolver(directory);
   const { layout } = resolver;
   if (await pathExists(layout.project)) throw new Error(`workspace is already initialized: ${layout.project}`);
@@ -329,6 +386,8 @@ export async function initializeWorkspace(directory: string, input: InitializeWo
   // New 3D-oracle workspaces default to derived authorship; an explicit clean-room project
   // declares "independent". Projects without a 3D oracle stay independent.
   const authorshipMode: AuthorshipMode = input.authorshipMode ?? (oracleRecord ? "derived" : "independent");
+  if (request.fidelity && !oracleRecord) throw new Error("source fidelity requires a 3D oracle");
+  if (request.criticalSemantics && !oracleRecord) throw new Error("criticalSemantics requires a 3D oracle");
   if (input.constructionMode !== undefined && !isConstructionMode(input.constructionMode)) {
     throw new Error(`constructionMode is invalid: ${String(input.constructionMode)}`);
   }
@@ -337,7 +396,8 @@ export async function initializeWorkspace(directory: string, input: InitializeWo
     id: input.id,
     goal: input.goal,
     profile: input.profile,
-    style: input.style ?? "low-poly-faithful",
+    style: styleId,
+    ...request,
     oracle: oracleRecord?.operationalPath ?? null,
     images: uniquePaths("image"),
     documents: uniquePaths("document"),
@@ -350,11 +410,12 @@ export async function initializeWorkspace(directory: string, input: InitializeWo
     ...(subjectContractRecord ? { subjectContract: subjectContractRecord.operationalPath } : {}),
   };
   const referenceIndex: ReferenceIndex = { schemaVersion: 1, records: records.map(({ source: _source, destination: _destination, ...record }) => record) };
-  const style = await loadStyleContract(project.style);
+  const style = await loadProjectStyle(project);
   const configurationHash = projectConfigurationHash(project, referenceIndex);
-  const subjectContractValue = subjectContractRecord ? JSON.parse(await readFile(subjectContractRecord.source, "utf8")) as GenericSubjectContract : undefined;
+  const subjectContractValue = await readSubjectContract(project, subjectContractRecord?.source);
   const subjectContractHash = optionalContractHash(subjectContractValue);
   const articulationRequired = getProfileContract(project.profile).articulation.length > 0 || Boolean(subjectContractValue?.articulation?.length);
+  if (request.fidelity && articulationRequired) throw new Error("source fidelity requires a rigid subject without articulation");
   const directories = ["refs/oracle", "refs/images", "refs/docs", "model", ".mesh2threejs/oracle/cache", ".mesh2threejs/evidence", ".mesh2threejs/reports", ".mesh2threejs/captures", ".mesh2threejs/visual-review", ".mesh2threejs/locks"];
   const created: string[] = [];
   try {
@@ -398,7 +459,8 @@ export async function initializeWorkspace(directory: string, input: InitializeWo
     for (const path of created.reverse()) await rm(path, { force: true });
     throw error;
   }
-  return { root: layout.root, layout, project, references: referenceIndex, directories };
+  return { root: layout.root, layout, project, references: referenceIndex, directories,
+    ...(project.triangleBudget !== undefined ? { effectiveTriangleMax: style.contract.complexity.triangleMax } : {}) };
 }
 
 export async function locateWorkspaceRoot(input: string): Promise<string> {
@@ -430,6 +492,8 @@ export interface ResumedWorkspace {
   state: TaskState;
   styleContract: StyleContract;
   styleContractHash: string;
+  /** The exact subject evaluated against the state-bound contract hash on resume. */
+  subjectContract?: GenericSubjectContract;
   resolved: { oracle: string | null; model: string; images: string[]; documents: string[]; subjectContract?: string };
   nextAction: ReturnType<typeof determineNextAction>;
 }
@@ -519,9 +583,9 @@ export async function resumeWorkspace(input: string): Promise<ResumedWorkspace> 
   if (!await pathExists(model)) throw new Error(`authored model is missing: ${project.model}`);
   const state = await loadTaskState(resolver.layout.internal.state);
   const subjectContract = project.subjectContract ? resolveListed([project.subjectContract], "document")[0] : undefined;
-  const subjectContractValue = subjectContract ? JSON.parse(await readFile(subjectContract, "utf8")) as GenericSubjectContract : undefined;
+  const subjectContractValue = await readSubjectContract(project, subjectContract);
   const subjectContractHash = optionalContractHash(subjectContractValue);
-  const style = await loadStyleContract(project.style);
+  const style = await loadProjectStyle(project);
   const currentProjectHash = projectConfigurationHash(project, referenceIndex);
   if (!state.projectConfigurationHash) throw new Error("workspace state has no bound project configuration; run an explicit migration or rebind");
   if (state.projectConfigurationHash !== currentProjectHash || state.profile !== project.profile || state.style !== project.style || state.certification !== project.certification) throw new Error("project configuration differs from state; run an explicit migration or rebind");
@@ -530,14 +594,13 @@ export async function resumeWorkspace(input: string): Promise<ResumedWorkspace> 
   if (state.profileContractHash !== profileContractHash(getProfileContract(project.profile))) throw new Error("profile contract differs from state; rebind before continuing");
   if (state.styleContractHash !== style.hash) throw new Error("style contract differs from state; rebind before continuing");
   if (state.subjectContractHash !== subjectContractHash || state.articulationRequired !== (getProfileContract(project.profile).articulation.length > 0 || Boolean(subjectContractValue?.articulation?.length))) throw new Error("subject articulation contract differs from state; rebind before continuing");
-  return { root, layout: resolver.layout, project, references: referenceIndex, state, styleContract: style.contract, styleContractHash: style.hash, resolved: { oracle, model, images: resolveListed(project.images, "image"), documents: resolveListed(project.documents, "document"), ...(subjectContract ? { subjectContract } : {}) }, nextAction: determineNextAction(state) };
+  return { root, layout: resolver.layout, project, references: referenceIndex, state, styleContract: style.contract, styleContractHash: style.hash,
+    ...(subjectContractValue ? { subjectContract: subjectContractValue } : {}),
+    resolved: { oracle, model, images: resolveListed(project.images, "image"), documents: resolveListed(project.documents, "document"), ...(subjectContract ? { subjectContract } : {}) }, nextAction: determineNextAction(state) };
 }
 
 export async function verifyWorkspaceCandidateIdentity(workspace: ResumedWorkspace, auditOptions?: import("./candidate.js").CandidateAuditOptions): Promise<CandidateIdentity> {
-  const subjectContract = workspace.resolved.subjectContract
-    ? JSON.parse(await readFile(workspace.resolved.subjectContract, "utf8")) as GenericSubjectContract
-    : undefined;
-  return inspectCandidateIdentity(workspace.resolved.model, neutralPoseForProfile(workspace.project.profile, subjectContract), auditOptions);
+  return inspectCandidateIdentity(workspace.resolved.model, neutralPoseForProfile(workspace.project.profile, workspace.subjectContract), auditOptions);
 }
 
 /** Explicitly starts a new evidence chain for the current project and reference bytes. */
@@ -561,13 +624,14 @@ export async function rebindWorkspace(input: string): Promise<ResumedWorkspace> 
       return { ...record, sha256: sha256(await readFile(path)) };
     })),
   };
-  const style = await loadStyleContract(project.style);
+  const style = await loadProjectStyle(project);
   const subjectRecord = project.subjectContract
     ? reboundReferences.records.find((record) => record.kind === "document" && record.operationalPath === project.subjectContract)
     : undefined;
   if (project.subjectContract && !subjectRecord) throw new Error(`project subject contract is absent from the reference index: ${project.subjectContract}`);
   const subjectPath = subjectRecord ? resolver.resolveReferencePath(subjectRecord.operationalPath, subjectRecord.mode) : undefined;
-  const subjectContract = subjectPath ? JSON.parse(await readFile(subjectPath, "utf8")) as GenericSubjectContract : undefined;
+  const subjectContract = await readSubjectContract(project, subjectPath);
+  if (project.fidelity && subjectContract?.articulation?.length) throw new Error("source fidelity requires a rigid subject without articulation");
   const next = createTaskState({
     taskId: project.id,
     profile: project.profile,

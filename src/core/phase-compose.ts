@@ -30,8 +30,12 @@ const TANK_PHASE_SEMANTIC_OWNERSHIP: Record<string, SemanticOwnershipPredicate> 
   final: ADMIT_ALL,
 };
 
+// The first generic gate measures the whole silhouette. One rigid seed owns every mapped
+// semantic, then attachments and identity features are inspected on that same assembly.
+const GENERIC_PHASE_SEMANTIC_OWNERSHIP = { "primary-mass": ADMIT_ALL };
+
 function profilePhaseOwnership(profile: ProfileId): Record<string, SemanticOwnershipPredicate> | null {
-  return profile === "tank" ? TANK_PHASE_SEMANTIC_OWNERSHIP : null;
+  return profile === "tank" ? TANK_PHASE_SEMANTIC_OWNERSHIP : GENERIC_PHASE_SEMANTIC_OWNERSHIP;
 }
 
 /**
@@ -70,6 +74,9 @@ export function phasesInvalidatedByReopen(profile: ProfileId, phase: string): st
  * "no mechanical restriction".
  */
 export function phaseSemanticScope(profile: ProfileId, phase: string): SemanticOwnershipPredicate | null {
+  // Registration predates the generic assembly. Re-registration diagnostics may inspect
+  // the existing candidate even though no builder phase is active yet.
+  if (profile === "generic" && phase === "oracle-registration") return null;
   const ownership = profilePhaseOwnership(profile);
   if (!ownership) return null;
   const predicates = phaseWithPrerequisites(profile, phase)
@@ -100,9 +107,9 @@ const PROTECTED_SOURCE_PHASES: Partial<Record<ProfileId, readonly string[]>> = {
  * ownership. This is profile-owned authority: oracle validation stays generic and never
  * hardcodes per-subject semantic vocabularies.
  */
-export function protectedSourceSemantics(profile: ProfileId): ExclusionProtectionPolicy {
+export function protectedSourceSemantics(profile: ProfileId, criticalSemantics: readonly string[] = []): ExclusionProtectionPolicy {
   const contract = getProfileContract(profile);
-  const declared = new Set([...contract.semantics.required, ...contract.semantics.critical]);
+  const declared = new Set([...contract.semantics.required, ...contract.semantics.critical, ...criticalSemantics]);
   const ownership = profilePhaseOwnership(profile);
   const predicates = (PROTECTED_SOURCE_PHASES[profile] ?? [])
     .map((phase) => ownership?.[phase])

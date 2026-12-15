@@ -1,4 +1,5 @@
 import type { RunAuthorityRecord } from "../core/run-authority.js";
+import type { CreateWorkspaceRunInput } from "../trusted/pipeline.js";
 
 /**
  * Typed client for the trusted reconstruction broker (closure plan §4.A5). Adapters and
@@ -141,7 +142,7 @@ export class BrokerClient {
   // ---- human/admin channel (admin token required; builder tokens are rejected server-side) ----
 
   /** TRUSTED INTAKE (remaining closure §6.1): host/user pins goal + oracle before builder control. */
-  createWorkspaceRun(input: { workspaceRoot: string; goal: string; oraclePath: string; workspaceId?: string; constructionMode?: "stylized-authored" | "derived-faithful"; images?: string[] }): Promise<{ runId: string; intake?: string }> {
+  createWorkspaceRun(input: CreateWorkspaceRunInput): Promise<{ runId: string; intake?: string; effectiveTriangleMax?: number }> {
     return this.call("create-workspace-run", { payload: input });
   }
 

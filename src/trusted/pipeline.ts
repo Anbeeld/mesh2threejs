@@ -1,15 +1,16 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import * as THREE from "three";
-import { resumeWorkspace, initializeWorkspace, createWorkspaceResolver, verifyWorkspaceOraclePreparation, type ResumedWorkspace } from "../core/workspace.js";
-import { recordEvidenceArtifact, isAuthoritativeEvidence, createWorkflowGateEvidenceArtifact, type EvidenceArtifact, type TaskState } from "../core/state.js";
+import { resumeWorkspace, initializeWorkspace, createWorkspaceResolver, verifyWorkspaceOraclePreparation, fidelityRequest, type FidelityRequest, type ResumedWorkspace } from "../core/workspace.js";
+import { recordEvidenceArtifact, isAuthoritativeEvidence, createWorkflowGateEvidenceArtifact, verifyEvidenceArtifact, type EvidenceArtifact, type TaskState } from "../core/state.js";
+import type { GateReport, Workorder } from "../types.js";
 import { TrustedRunAuthority, mirroredTaskState, stateMirrorFor, detectWorkspaceStateDrift, type RunAuthorityRecord, type ReviewBinding, type RunTransitionContext } from "../core/run-authority.js";
 import { computeSafeDefaultPolicy, projectPolicyIdentity, type PolicyDecision } from "../core/policy.js";
 import { assertCapability, type Capability } from "../core/capabilities.js";
 import { establishToolchain, type VerifiedToolchain } from "../core/toolchain.js";
 import type { CandidateExecutionAuthority } from "../core/exec-authority.js";
 import { routeSubject } from "../core/routing.js";
-import { canonicalJson, fingerprintScene, sha256 } from "../core/hashing.js";
+import { canonicalJson, fingerprintScene, fingerprintSnapshot, sha256 } from "../core/hashing.js";
 import { getProfileContract } from "../core/contracts.js";
 import { neutralPoseForProfile, requiredPosesForProfile } from "../core/orchestration.js";
 import {
@@ -24,8 +25,8 @@ import {
 } from "../core/oracle.js";
 import { evaluateAssemblyCoverage } from "../core/assembly.js";
 import { protectedSourceSemantics } from "../core/phase-compose.js";
-import { derivePhaseSeed, reconcileDerivedWorkspaceFromBindings } from "../core/derive.js";
-import { verifyDerivedLineage, derivedDirectory, loadTrustedGeneratedModules } from "../core/derivation.js";
+import { derivePhaseSeed, reconcileDerivedWorkspaceFromBindings, trustedGeneratedAuditOptions } from "../core/derive.js";
+import { verifyDerivedLineage, derivedDirectory, loadTrustedGeneratedModules, activeSeedDiagnostics, GENERATED_DIRECTORY } from "../core/derivation.js";
 import { performRenderRun, performOracleSanityRun, performQuickDiagnosticRun, verifyLatestOracleSanity } from "../core/workspace-render.js";import { createVisualReviewPacket, verifyVisualReviewPacketFiles, type ReviewFileReference } from "../core/review.js";
 import { serializeScene } from "../core/scene-serialization.js";
 import {
@@ -97,6 +98,15 @@ export interface TrustedReplayBundle {
   posedRoots: Array<{ pose: Record<string, number>; root: THREE.Object3D }>;
 }
 
+export interface CreateWorkspaceRunInput extends FidelityRequest {
+  workspaceRoot: string;
+  goal: string;
+  oraclePath: string;
+  workspaceId?: string;
+  constructionMode?: "stylized-authored" | "derived-faithful";
+  images?: string[];
+}
+
 export interface TrustedPipelineOptions {
   authority: TrustedRunAuthority;
   /** Package root for toolchain identity; defaults to this installation. */
@@ -110,6 +120,16 @@ export interface TrustedPipelineOptions {
    * Required for trusted runs; omitted in tests that inject their own staging.
    */
   executionScratchRoot?: string;
+}
+
+function canonicalSeedModules(workspace: ResumedWorkspace, state: TaskState, preparationIdentity: string) {
+  return loadTrustedGeneratedModules({
+    directory: derivedDirectory(workspace.layout.internal.root),
+    workspaceRoot: workspace.root,
+    preparationIdentity,
+    bindings: state.derivedBindings,
+    allowedPhases: new Set(getProfileContract(state.profile).phases.filter((phase) => phase.owner === "builder").map((phase) => phase.id)),
+  });
 }
 
 export class TrustedPipeline {
@@ -246,8 +266,9 @@ export class TrustedPipeline {
    * workspace. Trusted code routes the profile and computes every policy field — the
    * builder never supplies profile, authorship mode, certification, style, or thresholds.
    */
-  async createWorkspaceRun(input: { workspaceRoot: string; goal: string; oraclePath: string; workspaceId?: string; constructionMode?: "stylized-authored" | "derived-faithful"; images?: string[] }, capability: Capability): Promise<{ runId: string; intake: string }> {
+  async createWorkspaceRun(input: CreateWorkspaceRunInput, capability: Capability): Promise<{ runId: string; intake: string; effectiveTriangleMax?: number }> {
     assertCapability("create-workspace-run", capability);
+    const request = fidelityRequest(input);
     const routedProfile = routeSubject(input.goal);
     if (!/^[\w.-]+$/u.test(basename(input.oraclePath)) && !/\.glb$/iu.test(input.oraclePath)) {
       throw new PipelineError("INVALID_ORACLE", "oraclePath must point at a .glb source model");
@@ -256,24 +277,25 @@ export class TrustedPipeline {
       id: input.workspaceId ?? basename(resolve(input.workspaceRoot)),
       goal: input.goal,
       profile: routedProfile,
-      style: "low-poly-faithful",
+      ...request,
       certification: "oracle-relative",
       oracle: input.oraclePath,
       referenceMode: "copy",
       authorshipMode: "derived",
-      ...(input.constructionMode ? { constructionMode: input.constructionMode } : {}),
+      ...(input.constructionMode !== undefined ? { constructionMode: input.constructionMode } : {}),
       ...(input.images?.length ? { images: input.images } : {}),
     });
     const workspace = await resumeWorkspace(initialized.root);
     if (workspace.state.mirrorOfRun) {
       throw new PipelineError("WORKSPACE_ALREADY_BOUND", `workspace is already bound to trusted run ${workspace.state.mirrorOfRun.mirrorOfRun}`);
     }
-    const result = await this.bindSafeDefaultRun(workspace, "trusted", capability);
-    return { runId: result.runId, intake: "trusted" };
+    const result = await this.bindSafeDefaultRun(workspace, "trusted", capability, undefined, request);
+    return { runId: result.runId, intake: "trusted",
+      ...(request.triangleBudget !== undefined ? { effectiveTriangleMax: workspace.styleContract.complexity.triangleMax } : {}) };
   }
 
   /** Shared safe-default binding: route + policy computation + canonical run creation. */
-  private async bindSafeDefaultRun(workspace: ResumedWorkspace, intake: "trusted" | "builder-prepared", capability: Capability, runIdInput?: string): Promise<{ runId: string }> {
+  private async bindSafeDefaultRun(workspace: ResumedWorkspace, intake: "trusted" | "builder-prepared", capability: Capability, runIdInput?: string, trustedRequest?: FidelityRequest): Promise<{ runId: string }> {
     const routedProfile = routeSubject(workspace.project.goal);
     const computed = computeSafeDefaultPolicy({
       project: workspace.project,
@@ -281,6 +303,7 @@ export class TrustedPipeline {
       routedProfile,
       defaultStyle: "low-poly-faithful",
       defaultCertification: "oracle-relative",
+      ...(trustedRequest ? { trustedRequest } : {}),
     });
     if ("blocked" in computed) {
       throw new PipelineError(computed.blocked, `the project requests non-default policy; administrative approval is required (${computed.conflicts.join("; ")})`, computed.conflicts);
@@ -355,7 +378,7 @@ export class TrustedPipeline {
       sourceOriginalPath: oracleRecord.originalPath,
       referenceMode: oracleRecord.mode,
       preparedPath: resolver.toProjectPath(workspace.layout.internal.preparedOracle),
-      exclusionPolicy: protectedSourceSemantics(record.policy.profile),
+      exclusionPolicy: protectedSourceSemantics(record.policy.profile, record.policy.criticalSemantics),
     });
     await mkdir(dirname(workspace.layout.internal.oracleManifest), { recursive: true });
     await writeFile(workspace.layout.internal.oracleManifest, `${JSON.stringify(manifest, null, 2)}\n`);
@@ -380,7 +403,7 @@ export class TrustedPipeline {
     const repaired = await repairPreparedOracle(preparation.manifest, {
       ...config,
       preparedPath: `.mesh2threejs/oracle/prepared-repair-${preparation.manifest.repairHistory.length + 1}.json`,
-      exclusionPolicy: protectedSourceSemantics(record.policy.profile),
+      exclusionPolicy: protectedSourceSemantics(record.policy.profile, record.policy.criticalSemantics),
     }, workspace.root);
     await writeFile(workspace.layout.internal.oracleManifest, `${JSON.stringify(repaired, null, 2)}\n`);
     const next = await this.authority.recordComputedPreparation(runId, {
@@ -397,15 +420,18 @@ export class TrustedPipeline {
     await this.assertBindingsCurrent(record, workspace);
     const preparation = await verifyWorkspaceOraclePreparation(workspace);
     const oracle = await loadPreparedOracle(preparation.manifest, workspace.root);
-    const evidence = verifyOracleRegistration(oracle, expectation, { profile: record.policy.profile });
+    const requested = record.policy.criticalSemantics;
+    const evidence = verifyOracleRegistration(oracle, expectation, { profile: record.policy.profile, ...(requested ? { criticalSemantics: requested } : {}) });
+    const snapshot = snapshotScene(oracle);
+    const missingCriticalSemantics = evidence.missingCriticalSemantics ?? [];
     const assemblyCoverage = record.policy.profile === "tank" ? evaluateAssemblyCoverage(oracle, "tank") : undefined;
     const passed = evidence.passed && (assemblyCoverage?.passed ?? true);
-    const configHash = sha256(canonicalJson({ expectation, oraclePreparation: preparation.binding.identity }));
+    const configHash = sha256(canonicalJson({ expectation, oraclePreparation: preparation.binding.identity, criticalSemantics: requested }));
     const artifact = createWorkflowGateEvidenceArtifact({
       id: `registration-${record.mirrorSequence + 1}`,
       kind: "registration",
       phase: "oracle-registration",
-      oracleHash: fingerprintScene(oracle),
+      oracleHash: fingerprintSnapshot(snapshot),
       candidateHash: null,
       profileContractHash: record.embedded.state.profileContractHash,
       styleContractHash: record.embedded.state.styleContractHash,
@@ -428,6 +454,7 @@ export class TrustedPipeline {
     return {
       status: passed ? "registered" : "registration-failed",
       passed,
+      ...(missingCriticalSemantics.length ? { missingCriticalSemantics } : {}),
       ...(assemblyCoverage && !assemblyCoverage.passed ? { unresolvedAssemblies: assemblyCoverage.unresolved.map((item) => item.objectId) } : {}),
     };
   }
@@ -467,30 +494,41 @@ export class TrustedPipeline {
     };
   }
 
-  /** Current authoritative failing workorders from canonical trusted evidence (§7.2). */
+  /** Prefer verified gate workorders. A retained diagnostic seed never creates gate evidence. */
   async workorders(runId: string): Promise<Record<string, unknown>> {
     const record = await this.loadRecord(runId);
-    void record;
-    const state = (await this.authority.readRun(runId)).embedded.state;
+    const state = record.embedded.state;
     const activePhase = state.activePhase;
     const latest = Object.values(state.evidence)
-      .filter((item) => item.kind === "deterministic-gate" && item.phase === activePhase && item.valid && item.artifact)
+      .filter((item) => item.kind === "deterministic-gate" && item.phase === activePhase && item.valid && item.verified && item.candidateHash === state.candidateHash && item.artifact)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
     let latestGate: Record<string, unknown> | null = null;
-    let workorders: Array<Record<string, unknown>> = [];
+    let workorders: Workorder[] = [];
+    let source: "gate" | "derive" | null = null;
     if (latest?.artifact) {
-      try {
-        const report = JSON.parse(await readFile(this.resolveWorkspace(latest.artifact, await this.loadRunWorkspace(record)), "utf8")) as { report?: { passed?: boolean; score?: number; workorders?: Array<Record<string, unknown>>, rows?: Array<{ passed: boolean; code: string }> } };
-        const inner = report.report ?? report as never;
-        latestGate = { evidenceId: latest.id, phase: latest.phase, createdAt: latest.createdAt, ...(inner.passed !== undefined ? { passed: inner.passed } : {}), ...(inner.score !== undefined ? { score: inner.score } : {}), failingCodes: (inner.rows ?? []).filter((row) => !row.passed).map((row) => row.code) };
-        workorders = inner.workorders ?? [];
-      } catch { /* unreadable artifact falls through to empty workorders */ }
+      const artifact = JSON.parse(await readFile(resolve(record.workspaceRoot, latest.artifact), "utf8")) as EvidenceArtifact;
+      verifyEvidenceArtifact(artifact);
+      if (artifact.artifactHash !== latest.artifactHash) throw new Error("gate artifact differs from the canonical evidence record");
+      const report = artifact.result.details as GateReport;
+      latestGate = { evidenceId: latest.id, phase: latest.phase, createdAt: latest.createdAt, passed: report.passed, score: report.score, failingCodes: report.rows.filter((row) => !row.passed).map((row) => row.code) };
+      source = "gate";
+      workorders = report.workorders;
+    } else if (state.candidateHash === null && state.derivedBindings[`${GENERATED_DIRECTORY}/${activePhase}.mjs`]) {
+      // This read-only operation can run during a derive. Never rewrite or reconcile
+      // the mirror from an older snapshot, and only trust the canonical bindings.
+      const workspace = { ...await resumeWorkspace(record.workspaceRoot), state };
+      await this.assertBindingsCurrent(record, workspace);
+      const preparation = await verifyWorkspaceOraclePreparation(workspace);
+      const trustedModules = await canonicalSeedModules(workspace, state, preparation.binding.identity);
+      const diagnostics = await activeSeedDiagnostics(workspace, trustedModules);
+      if (diagnostics) ({ source, workorders } = diagnostics);
     }
     const { determineNextAction } = await import("../core/state.js");
     const nextAction = determineNextAction(state);
     return {
       runId,
       activePhase,
+      source,
       workorders,
       latestGate,
       stagnation: { attempts: state.attempts.length, route: state.route },
@@ -511,7 +549,7 @@ export class TrustedPipeline {
     const oracle = await loadPreparedOracle(manifest.manifest, workspace.root);
     const stylizedAudit = effectiveConstructionMode(record.policy.constructionMode) === "stylized-authored"
       ? { trustedGeneratedModules: await loadTrustedAuthoredModules({ workspaceRoot: workspace.root, authoredBindings: record.embedded.state.authoredBindings ?? {} }) }
-      : await (await import("../core/derive.js")).trustedGeneratedAuditOptions(workspace, manifest.binding.identity);
+      : await trustedGeneratedAuditOptions(workspace, manifest.binding.identity);
     const execution = await inspectWorkspaceCandidateViaExecutor({
       workspaceRoot: workspace.root,
       modelEntryPath: workspace.resolved.model,
@@ -1044,13 +1082,7 @@ export class TrustedPipeline {
     const preparationIdentity = preparation.binding.identity;
     // persistState routes durable binding mutations through the CANONICAL authority.
     const persistState = async (state: TaskState): Promise<TaskState> => {
-      const next = await this.authority.recordComputedDerivedBindings(runId, {
-        bindings: state.derivedBindings,
-        preparationIdentity,
-        ...(state.candidateHash ? { candidateHash: state.candidateHash } : {}),
-        phaseGeometryHashes: state.phaseGeometryHashes,
-        stateAfter: state,
-      });
+      const next = await this.authority.recordComputedDerivedBindings(runId, state);
       await this.commitCanonicalAndMirror(next);
       return next.embedded.state;
     };
@@ -1070,15 +1102,15 @@ export class TrustedPipeline {
       profile: workspace.project.profile,
       authorshipMode: "derived",
       derivedBindings: fresh.embedded.state.derivedBindings,
-      trustedModules: await loadTrustedGeneratedModules({
-        directory: derivedDirectory(workspace.layout.internal.root),
-        workspaceRoot: workspace.root,
-        preparationIdentity,
-        bindings: fresh.embedded.state.derivedBindings,
-        allowedPhases: new Set(getProfileContract(workspace.project.profile).phases.filter((item) => item.owner === "builder").map((item) => item.id)),
-      }),
+      trustedModules: await canonicalSeedModules(workspace, fresh.embedded.state, preparationIdentity),
     });
-    return { status: result.status, phase: result.phase, operator: result.operator, tiers: result.tiers, ...(result.selected ? { selected: result.selected } : {}), ...(result.note ? { note: result.note } : {}) };
+    return {
+      status: result.status, phase: result.phase, operator: result.operator, tiers: result.tiers,
+      ...(result.selected ? { selected: result.selected } : {}),
+      ...(result.reasonCode ? { reasonCode: result.reasonCode } : {}),
+      ...(result.workorders ? { workorders: result.workorders } : {}),
+      ...(result.note ? { note: result.note } : {}),
+    };
   }
 
   async gate(runId: string, options: { global?: boolean } = {}, _capability: Capability): Promise<Record<string, unknown>> {
@@ -1265,13 +1297,7 @@ export class TrustedPipeline {
         profile: workspace.project.profile,
         authorshipMode: "derived",
         derivedBindings: state.derivedBindings,
-        trustedModules: await loadTrustedGeneratedModules({
-          directory: derivedDirectory(workspace.layout.internal.root),
-          workspaceRoot: workspace.root,
-          preparationIdentity: preparation.binding.identity,
-          bindings: state.derivedBindings,
-          allowedPhases: new Set(getProfileContract(workspace.project.profile).phases.filter((item) => item.owner === "builder").map((item) => item.id)),
-        }),
+        trustedModules: await canonicalSeedModules(workspace, state, preparation.binding.identity),
       });
     }
     const computation = await computeWorkspaceGate(workspace, {

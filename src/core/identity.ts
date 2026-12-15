@@ -1,8 +1,8 @@
 import type { CertificationLevel, ProfileId } from "../types.js";
 import { canonicalJson, sha256 } from "./hashing.js";
 
-export const EVALUATOR_VERSION = "8";
-export const MEASUREMENT_VERSION = "4";
+export const EVALUATOR_VERSION = "9";
+export const MEASUREMENT_VERSION = "5";
 
 /**
  * Execution provenance of the sandbox that evaluated the candidate (closure plan §6.C5):

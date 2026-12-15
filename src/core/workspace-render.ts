@@ -7,10 +7,21 @@ import { createWorkspaceResolver } from "./workspace.js";
 import { fingerprintScene, canonicalJson, sha256 } from "./hashing.js";
 import { snapshotScene } from "./geometry.js";
 import { measureBounds } from "./measurement.js";
-import { compareRegionDiagnostics, createComparisonBoard, createTurntable, deriveCanonicalFrame, standardRenderProfile, writeCapturePng } from "./render.js";
+import { compareRegionDiagnostics, createTurntable, deriveCanonicalFrame, standardRenderProfile, writeCapturePng } from "./render.js";
+import { createComparisonDepth, overlapBoard, type ComparisonDepth, type OverlapMetrics } from "./overlap.js";
 import { renderCapture, type RenderBackend } from "./three-render.js";
 import { bindEvidenceConfig, createRenderEvidenceArtifact, loadTaskState, recordEvidenceArtifact, saveTaskState } from "./state.js";
-import type { CaptureCamera, CapturePass } from "../types.js";
+import type { CaptureCamera, CaptureFrame, CapturePass, RenderProfile, SceneSnapshot } from "../types.js";
+
+type CaptureSubject = { root: import("three").Object3D; snapshot: SceneSnapshot };
+
+/** No candidate-specific alignment or framing. Keep both depth buffers only for beauty. */
+function renderPair(oracle: CaptureSubject, candidate: CaptureSubject, profile: RenderProfile, camera: CaptureCamera, backend: RenderBackend, pass: CapturePass) {
+  const depth = pass === "beauty" ? createComparisonDepth(profile, camera) : undefined;
+  const oracleFrame = renderCapture({ ...oracle, profile, camera, pass, backend, ...(depth ? { depthBuffer: depth.oracle } : {}) }).frame;
+  const candidateFrame = renderCapture({ ...candidate, profile, camera, pass, backend, ...(depth ? { depthBuffer: depth.candidate } : {}) }).frame;
+  return { oracleFrame, candidateFrame, depth };
+}
 
 export interface RenderManifestCapture {
   subject: "oracle" | "candidate";
@@ -25,6 +36,18 @@ export interface HashedArtifactPath {
   sha256: string;
 }
 
+export interface ComparisonBoardArtifact extends HashedArtifactPath {
+  cameraId: string;
+  metrics: OverlapMetrics;
+}
+
+async function writeOverlapBoard(directory: string, oracle: CaptureFrame, candidate: CaptureFrame, depth: ComparisonDepth): Promise<ComparisonBoardArtifact> {
+  const path = join(directory, `${oracle.cameraId}-comparison.png`);
+  const board = overlapBoard(oracle, candidate, depth);
+  await writeCapturePng(path, board);
+  return { path, sha256: sha256(await readFile(path)), cameraId: oracle.cameraId, metrics: board.metrics };
+}
+
 export interface WorkspaceRenderManifest {
   schemaVersion: 1;
   kind: string;
@@ -36,7 +59,7 @@ export interface WorkspaceRenderManifest {
   frame: ReturnType<typeof deriveCanonicalFrame>;
   profileHash: string;
   captures: RenderManifestCapture[];
-  comparisonBoards: HashedArtifactPath[];
+  comparisonBoards: ComparisonBoardArtifact[];
   turntable: HashedArtifactPath[];
   regionDiagnostics: HashedArtifactPath;
 }
@@ -63,7 +86,7 @@ export interface RenderRunResult {
   manifestPath: string;
   directory: string;
   runId?: string;
-  comparisonBoards: HashedArtifactPath[];
+  comparisonBoards: ComparisonBoardArtifact[];
   turntable: HashedArtifactPath[];
   regionDiagnostics: HashedArtifactPath;
   captureCount: number;
@@ -94,13 +117,10 @@ export async function performRenderRun(options: PerformRenderRunOptions): Promis
   await mkdir(directory, { recursive: true });
   const passes: CapturePass[] = ["beauty", "alpha-silhouette", "semantic-id", "depth", "normal", "roughness-material-id"];
   const captures: RenderManifestCapture[] = [];
-  const boards: string[] = [];
+  const comparisonBoards: ComparisonBoardArtifact[] = [];
   for (const cameraId of ["side", "front", "plan"] as const) {
     for (const pass of passes) {
-      const oracleRendered = renderCapture({ root: oracle, snapshot: oracleSnapshot, profile, camera: frame.cameras[cameraId], pass, backend: requestedBackend });
-      const candidateRendered = renderCapture({ root: candidate, snapshot: candidateSnapshot, profile, camera: frame.cameras[cameraId], pass, backend: requestedBackend });
-      const oracleFrame = oracleRendered.frame;
-      const candidateFrame = candidateRendered.frame;
+      const { oracleFrame, candidateFrame, depth } = renderPair({ root: oracle, snapshot: oracleSnapshot }, { root: candidate, snapshot: candidateSnapshot }, profile, frame.cameras[cameraId], requestedBackend, pass);
       const oraclePath = join(directory, `${cameraId}-oracle-${pass}.png`);
       const candidatePath = join(directory, `${cameraId}-candidate-${pass}.png`);
       await writeCapturePng(oraclePath, oracleFrame);
@@ -109,10 +129,9 @@ export async function performRenderRun(options: PerformRenderRunOptions): Promis
         { subject: "oracle", pass, cameraId, path: toStoredPath(oraclePath), sha256: sha256(await readFile(oraclePath)) },
         { subject: "candidate", pass, cameraId, path: toStoredPath(candidatePath), sha256: sha256(await readFile(candidatePath)) },
       );
-      if (pass === "beauty") {
-        const board = join(directory, `${cameraId}-comparison.png`);
-        await createComparisonBoard(board, oracleFrame, candidateFrame);
-        boards.push(board);
+      if (depth) {
+        const board = await writeOverlapBoard(directory, oracleFrame, candidateFrame, depth);
+        comparisonBoards.push({ ...board, path: toStoredPath(board.path) });
       }
     }
   }
@@ -122,7 +141,6 @@ export async function performRenderRun(options: PerformRenderRunOptions): Promis
   await writeFile(regionDiagnosticsPath, `${JSON.stringify({ schemaVersion: 1, rows: compareRegionDiagnostics(oracleSnapshot, candidateSnapshot, profile, [frame.cameras.side, frame.cameras.front, frame.cameras.plan]) }, null, 2)}\n`, { flag: "wx" });
   const regionDiagnostics = { path: toStoredPath(regionDiagnosticsPath), sha256: sha256(await readFile(regionDiagnosticsPath)) };
   const actualBackend: RenderRunResult["backend"] = requestedBackend === "three-webgl" ? "three-webgl" : "deterministic-cpu";
-  const comparisonBoards = await Promise.all(boards.map(async (path) => ({ path: toStoredPath(path), sha256: sha256(await readFile(path)) })));
   const turntable = await Promise.all(turntablePaths.map(async (path) => ({ path: toStoredPath(path), sha256: sha256(await readFile(path)) })));
   const manifest: WorkspaceRenderManifest = {
     schemaVersion: 1,
@@ -171,13 +189,13 @@ export interface QuickDiagnosticResult {
   backend: "deterministic-cpu" | "three-webgl";
   directory: string;
   manifestPath: string;
-  boards: HashedArtifactPath[];
+  boards: ComparisonBoardArtifact[];
   captures: number;
 }
 
 /**
- * Cheap agent-side sanity captures for the ACTIVE phase: one side comparison, one front
- * comparison, and one perspective comparison, beauty pass only. This is a builder diagnostic
+ * Cheap agent-side sanity captures for the ACTIVE phase: side, front, plan and perspective
+ * comparisons with depth overlays from the beauty pass only. This is a builder diagnostic
  * surface — it never records visual-review evidence, never emits a turntable, and its run
  * directories are deliberately invisible to user-review packet assembly (`quick-*` vs `render-*`).
  */
@@ -202,18 +220,15 @@ export async function performQuickDiagnosticRun(workspace: ResumedWorkspace, man
     { id: "perspective", camera: perspective },
   ];
   let captures = 0;
-  const boards: HashedArtifactPath[] = [];
+  const boards: ComparisonBoardArtifact[] = [];
   for (const view of views) {
-    const oracleFrame = renderCapture({ root: oracle, snapshot: oracleSnapshot, profile, camera: view.camera, pass: "beauty", backend }).frame;
-    const candidateFrame = renderCapture({ root: candidate, snapshot: candidateSnapshot, profile, camera: view.camera, pass: "beauty", backend }).frame;
+    const { oracleFrame, candidateFrame, depth } = renderPair({ root: oracle, snapshot: oracleSnapshot }, { root: candidate, snapshot: candidateSnapshot }, profile, view.camera, backend, "beauty");
     const oraclePath = join(directory, `${view.id}-oracle-beauty.png`);
     const candidatePath = join(directory, `${view.id}-candidate-beauty.png`);
     await writeCapturePng(oraclePath, oracleFrame);
     await writeCapturePng(candidatePath, candidateFrame);
     captures += 2;
-    const board = join(directory, `${view.id}-comparison.png`);
-    await createComparisonBoard(board, oracleFrame, candidateFrame);
-    boards.push({ path: board, sha256: sha256(await readFile(board)) });
+    boards.push(await writeOverlapBoard(directory, oracleFrame, candidateFrame, depth!));
   }
   const manifestPayload = {
     schemaVersion: 1,
@@ -223,7 +238,7 @@ export async function performQuickDiagnosticRun(workspace: ResumedWorkspace, man
     oracleHash: fingerprintScene(oracle),
     candidateHash: candidateIdentity.candidateHash,
     views: views.map((view) => view.id),
-    boards: boards.map((board) => ({ path: board.path, sha256: board.sha256 })),
+    boards,
   };
   const manifestPath = join(directory, "quick-manifest.json");
   await writeFile(manifestPath, `${JSON.stringify(manifestPayload, null, 2)}\n`, { flag: "wx" });

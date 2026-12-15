@@ -199,12 +199,14 @@ export async function createGhostOverlayBoard(path: string, oracleSilhouette: Ca
   const data = new Uint8Array(candidateBeauty.data);
   for (let index = 0; index < size; index += 1) {
     const offset = index * 4;
-    const oracleAlpha = oracleSilhouette.data[offset + 3]! / 255;
+    const oracleAlpha = 0.5 * oracleSilhouette.data[offset + 3]! / 255;
     if (oracleAlpha <= 0) continue;
-    // 50% ghost: blend the oracle silhouette color over the candidate render.
+    const candidateAlpha = (1 - oracleAlpha) * candidateBeauty.data[offset + 3]! / 255;
+    const alpha = oracleAlpha + candidateAlpha;
     for (let channel = 0; channel < 3; channel += 1) {
-      data[offset + channel] = Math.round((oracleSilhouette.data[offset + channel]! * 0.5 + candidateBeauty.data[offset + channel]! * 0.5));
+      data[offset + channel] = Math.round((oracleSilhouette.data[offset + channel]! * oracleAlpha + candidateBeauty.data[offset + channel]! * candidateAlpha) / alpha);
     }
+    data[offset + 3] = Math.round(255 * alpha);
   }
   await writeCapturePng(path, { ...candidateBeauty, data, cameraId: `${candidateBeauty.cameraId}-ghost` });
   return { path, width: candidateBeauty.width, height: candidateBeauty.height };

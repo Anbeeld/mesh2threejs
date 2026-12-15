@@ -7,7 +7,6 @@ import {
   recordAttempt,
   reopenPhase,
   verifyEvidenceArtifact,
-  type DerivedBinding,
   type EvidenceArtifact,
   type EvidenceRecord,
   type PhaseLock,
@@ -298,6 +297,23 @@ function recomputePolicyFields(record: RunAuthorityRecord): RunAuthorityRecord {
   return record;
 }
 
+function emptyReview(candidateHash: string | null): ReviewBinding {
+  return {
+    packetHash: null,
+    packetFile: null,
+    replayHash: null,
+    candidateHash,
+    oraclePreparationIdentity: null,
+    evaluationIdentityHash: null,
+    toolchainId: null,
+    scene: null,
+    captures: [],
+    humanApproval: null,
+    constructionFreezeId: null,
+    styleBindingHash: null,
+  };
+}
+
 export class TrustedRunAuthority {
   constructor(private readonly store: RunAuthorityStore) {}
 
@@ -311,20 +327,6 @@ export class TrustedRunAuthority {
     if (input.requestedBy === "builder" && input.policyDecisions.some((decision) => decision.source !== "safe-default" && decision.source !== "trusted-router")) {
       throw new Error("a builder may only begin runs under the safe-default policy; non-default policy requires human/admin approval");
     }
-    const emptyReview: ReviewBinding = {
-      packetHash: null,
-      packetFile: null,
-      replayHash: null,
-      candidateHash: null,
-      oraclePreparationIdentity: null,
-      evaluationIdentityHash: null,
-      toolchainId: null,
-      scene: null,
-      captures: [],
-      humanApproval: null,
-      constructionFreezeId: null,
-      styleBindingHash: null,
-    };
     const record = recomputePolicyFields({
       schemaVersion: 1,
       runId: input.runId,
@@ -338,7 +340,7 @@ export class TrustedRunAuthority {
       oraclePreparationIdentity: input.initialState.oraclePreparation?.identity ?? null,
       candidateHash: input.initialState.candidateHash ?? null,
       candidateExecution: null,
-      review: emptyReview,
+      review: emptyReview(input.initialState.candidateHash),
       intake: input.intake ?? "builder-prepared",
       finalReplay: null,
       viewerStartApproved: false,
@@ -382,6 +384,8 @@ export class TrustedRunAuthority {
         // change policy/contracts/thresholds.
         const updated = reopenPhase(state, action.phase, action.reason);
         next.embedded.state = updated;
+        next.candidateHash = updated.candidateHash;
+        if (next.candidateHash === null) next.candidateExecution = null;
         this.invalidateReviewAndReplay(next);
         break;
       }
@@ -412,7 +416,7 @@ export class TrustedRunAuthority {
    * human approval and the stored replay together.
    */
   private invalidateReviewAndReplay(next: RunAuthorityRecord): void {
-    next.review.humanApproval = null;
+    next.review = emptyReview(next.candidateHash);
     next.finalReplay = null;
     if (next.status === "awaiting-human-review") next.status = "active";
   }
@@ -454,27 +458,19 @@ export class TrustedRunAuthority {
   }
 
   /** INTERNAL — trusted pipeline only. Records derived bindings produced by trusted derive code. */
-  async recordComputedDerivedBindings(runId: string, input: {
-    bindings: Record<string, DerivedBinding>;
-    preparationIdentity: string;
-    candidateHash?: string | null;
-    phaseGeometryHashes?: Record<string, string>;
-    stateAfter?: TaskState;
-  }): Promise<RunAuthorityRecord> {
-    const record = await this.store.load(runId);
-    const expectedSequence = record.mirrorSequence;
-    const next = clone(record);
-    let state = input.stateAfter ? clone(input.stateAfter) : next.embedded.state;
-    state.derivedBindings = clone(input.bindings);
-    if (input.candidateHash !== undefined && input.candidateHash !== null) {
-      const changed = next.candidateHash !== null && next.candidateHash !== input.candidateHash;
-      state = bindCandidatePhases(state, input.candidateHash, input.phaseGeometryHashes ?? state.phaseGeometryHashes);
-      next.candidateHash = input.candidateHash;
-      next.review.candidateHash = input.candidateHash;
-      if (changed) this.invalidateReviewAndReplay(next);
-    }
-    next.embedded.state = state;
-    return this.persistComputed(next, expectedSequence);
+  async recordComputedDerivedBindings(runId: string, stateAfter: TaskState): Promise<RunAuthorityRecord> {
+    return this.saveComputed(runId, stateAfter, (next) => {
+      if (stateAfter.candidateHash !== null) {
+        next.embedded.state = bindCandidatePhases(stateAfter, stateAfter.candidateHash, stateAfter.phaseGeometryHashes);
+      }
+      // A replaced seed has no measured identity until the next gate. Null is a
+      // deliberate invalidation, never a request to retain the previous hash.
+      if (stateAfter.candidateHash === null || next.candidateHash !== stateAfter.candidateHash) {
+        next.candidateHash = stateAfter.candidateHash;
+        next.candidateExecution = null;
+        this.invalidateReviewAndReplay(next);
+      }
+    });
   }
 
   /**
@@ -581,9 +577,9 @@ export class TrustedRunAuthority {
     if (replay.candidateHash !== next.candidateHash) throw new Error("computed replay does not match the canonical candidate");
     if (replay.oraclePreparationIdentity !== next.oraclePreparationIdentity) throw new Error("computed replay does not match the canonical oracle preparation");
     const changed = !next.finalReplay || next.finalReplay.replayHash !== replay.replayHash;
+    if (changed && next.review.packetHash) this.invalidateReviewAndReplay(next);
     next.finalReplay = clone(replay);
     next.review.replayHash = replay.replayHash;
-    if (changed && next.review.humanApproval) this.invalidateReviewAndReplay(next);
     return this.persistComputed(next, expectedSequence);
   }
 
@@ -633,13 +629,7 @@ export class TrustedRunAuthority {
       await verifyBoundReviewArtifacts(next);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      next.review.packetHash = null;
-      next.review.packetFile = null;
-      next.review.scene = null;
-      next.review.captures = [];
-      next.review.humanApproval = null;
-      next.finalReplay = null;
-      if (next.status === "awaiting-human-review") next.status = "active";
+      this.invalidateReviewAndReplay(next);
       next.mirrorSequence += 1;
       await this.store.save(next, expectedSequence);
       throw new Error(`${detail}\nthe review binding is invalidated; run review-ready again for a new capture set`);

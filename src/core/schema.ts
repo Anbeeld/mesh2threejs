@@ -87,7 +87,31 @@ export const projectManifestSchema = {
     subjectContract: { type: "string", minLength: 1 },
     authorshipMode: { enum: ["derived", "independent"] },
     constructionMode: { enum: ["derived-faithful", "stylized-authored"] },
+    triangleBudget: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+    fidelity: { const: "source" },
+    criticalSemantics: {
+      type: "array", minItems: 1, uniqueItems: true,
+      items: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9_.-]*$", not: { enum: ["constructor", "prototype", "toString", "toLocaleString", "valueOf", "hasOwnProperty", "propertyIsEnumerable", "isPrototypeOf"] } },
+    },
   },
+  dependentSchemas: {
+    criticalSemantics: {
+      required: ["authorshipMode"],
+      properties: {
+        profile: { const: "generic" }, oracle: { type: "string", minLength: 1 }, authorshipMode: { const: "derived" },
+        constructionMode: { const: "derived-faithful" }, subjectContract: false,
+      },
+    },
+  },
+  if: { properties: { style: { const: "source-faithful" } } },
+  then: {
+    required: ["fidelity", "authorshipMode"],
+    properties: {
+      fidelity: { const: "source" }, profile: { const: "generic" }, oracle: { type: "string", minLength: 1 },
+      authorshipMode: { const: "derived" }, constructionMode: { const: "derived-faithful" }, triangleBudget: false,
+    },
+  },
+  else: { properties: { fidelity: false } },
   additionalProperties: false,
 } as const;
 

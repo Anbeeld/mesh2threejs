@@ -210,6 +210,18 @@ export function repairSpecHash(spec: DerivedRepairSpec): string {
   return sha256(canonicalJson(spec));
 }
 
+function indicesAfterBakedScale(indices: Uint32Array, [x, y, z]: Vec3): Uint32Array {
+  if (Math.sign(x) * Math.sign(y) * Math.sign(z) >= 0) return indices;
+  // The runtime matrix no longer carries this reflection. Reverse winding on a
+  // copy so a repair cannot change the source mesh used by other derivation trials.
+  const flipped = indices.slice();
+  for (let i = 0; i < flipped.length; i += 3) {
+    flipped[i + 1] = indices[i + 2]!;
+    flipped[i + 2] = indices[i + 1]!;
+  }
+  return flipped;
+}
+
 function buildPrimitiveGeometry(primitive: RepairPrimitive): { positions: Float32Array; indices: Uint32Array } {
   let geometry: THREE.BufferGeometry;
   if (primitive.kind === "box") {
@@ -236,7 +248,7 @@ function buildPrimitiveGeometry(primitive: RepairPrimitive): { positions: Float3
   for (let index = 0; index < vertexCount; index += 1) indices[index] = index;
   geometry.dispose();
   indexed.dispose();
-  return { positions, indices };
+  return { positions, indices: primitive.kind === "box" ? indicesAfterBakedScale(indices, primitive.size) : indices };
 }
 
 /**
@@ -246,6 +258,7 @@ function buildPrimitiveGeometry(primitive: RepairPrimitive): { positions: Float3
  */
 export function applyRepairSpec(nodes: SeedNode[], spec: DerivedRepairSpec): SeedNode[] {
   let working = nodes.map((node) => ({ ...node }));
+  const rigid = spec.phase === "primary-mass";
   const exists = (id: string): boolean => working.some((node) => node.semanticId === id);
   for (const operation of spec.operations) {
     switch (operation.op) {
@@ -262,14 +275,22 @@ export function applyRepairSpec(nodes: SeedNode[], spec: DerivedRepairSpec): See
       case "component-transform": {
         const node = working.find((entry) => entry.semanticId === operation.target);
         if (!node) throw new Error(`repair target does not exist in phase ${spec.phase}: ${operation.target}`);
+        const translation = operation.translate ?? ([0, 0, 0] as const);
+        const scale = operation.scale ?? ([1, 1, 1] as const);
         if (node.kind === "group") {
-          const translation = operation.translate ?? ([0, 0, 0] as const);
-          const scale = operation.scale ?? ([1, 1, 1] as const);
           node.position = [
             (node.position?.[0] ?? 0) * scale[0] + translation[0],
             (node.position?.[1] ?? 0) * scale[1] + translation[1],
             (node.position?.[2] ?? 0) * scale[2] + translation[2],
           ];
+          break;
+        }
+        // Translation has no pivot. Avoid subtracting a distant centroid from
+        // tiny features, and preserve the exact input bytes for identity edits.
+        if (rigid && scale.every(value => value === 1) && !operation.rotateDegrees?.some(value => value !== 0)) {
+          if (translation.some(value => value !== 0)) {
+            node.positions = node.positions!.map((value, i) => value + translation[i % 3]!);
+          }
           break;
         }
         const positions = Float32Array.from(node.positions!);
@@ -282,7 +303,7 @@ export function applyRepairSpec(nodes: SeedNode[], spec: DerivedRepairSpec): See
           center[2] += positions[index * 3 + 2]! / count;
         }
         const rotation = (operation.rotateDegrees ?? [0, 0, 0]).map((degrees) => (degrees * Math.PI) / 180);
-        const scale = operation.scale ?? [1, 1, 1];
+        const coordinate = (value: number) => rigid ? value : Number(value.toFixed(5));
         const euler = new THREE.Euler(rotation[0]!, rotation[1]!, rotation[2]!);
         const quaternion = new THREE.Quaternion().setFromEuler(euler);
         const vector = new THREE.Vector3();
@@ -292,15 +313,19 @@ export function applyRepairSpec(nodes: SeedNode[], spec: DerivedRepairSpec): See
             (positions[index * 3 + 1]! - center[1]) * scale[1],
             (positions[index * 3 + 2]! - center[2]) * scale[2],
           ).applyQuaternion(quaternion);
-          positions[index * 3] = Number((vector.x + center[0] + (operation.translate?.[0] ?? 0)).toFixed(5));
-          positions[index * 3 + 1] = Number((vector.y + center[1] + (operation.translate?.[1] ?? 0)).toFixed(5));
-          positions[index * 3 + 2] = Number((vector.z + center[2] + (operation.translate?.[2] ?? 0)).toFixed(5));
+          positions[index * 3] = coordinate(vector.x + center[0] + translation[0]);
+          positions[index * 3 + 1] = coordinate(vector.y + center[1] + translation[1]);
+          positions[index * 3 + 2] = coordinate(vector.z + center[2] + translation[2]);
         }
         node.positions = positions;
+        node.indices = indicesAfterBakedScale(node.indices!, scale);
         break;
       }
       case "component-drop": {
         if (!exists(operation.target)) throw new Error(`repair target does not exist in phase ${spec.phase}: ${operation.target}`);
+        if (rigid && working.some((node) => node.logicalOwner === operation.target)) {
+          throw new Error(`cannot drop logical owner ${operation.target}; reparent or remove its children first`);
+        }
         working = working.filter((node) => node.semanticId !== operation.target && node.parentSemanticId !== operation.target);
         break;
       }
@@ -311,6 +336,19 @@ export function applyRepairSpec(nodes: SeedNode[], spec: DerivedRepairSpec): See
           throw new Error(`hierarchy-parent target must be an existing group semantic: ${String(operation.parent)}`);
         }
         if (operation.parent === operation.target) throw new Error("hierarchy-parent cannot parent a node onto itself");
+        if (rigid) {
+          // Rigid vertices and group origins are already in world space. Record only the
+          // logical relationship; applying a second frame transform would move the part.
+          const owners = new Map(working.map((entry) => [entry.semanticId, entry.logicalOwner]));
+          const seen = new Set([node.semanticId]);
+          for (let owner = operation.parent; owner; owner = owners.get(owner) ?? null) {
+            if (seen.has(owner)) throw new Error(`hierarchy-parent would create a logical ownership cycle at ${owner}`);
+            seen.add(owner);
+          }
+          if (operation.parent) node.logicalOwner = operation.parent;
+          else delete node.logicalOwner;
+          break;
+        }
         if (operation.parent) {
           // World-preserving rebake: meshes keep their owner-local coordinates relative to
           // the NEW pivot origin; groups shift their stored world position.
@@ -350,8 +388,11 @@ export function applyRepairSpec(nodes: SeedNode[], spec: DerivedRepairSpec): See
           indices: geometry.indices,
         };
         if (existingIndex >= 0) {
-          if (working[existingIndex]!.role !== undefined) replacement.role = working[existingIndex]!.role;
-          if (working[existingIndex]!.parentSemanticId !== undefined) replacement.parentSemanticId = working[existingIndex]!.parentSemanticId;
+          const existing = working[existingIndex]!;
+          if (rigid && existing.logicalOwner) replacement.logicalOwner = existing.logicalOwner;
+          if (rigid && existing.material) replacement.material = existing.material;
+          if (existing.role !== undefined) replacement.role = existing.role;
+          if (existing.parentSemanticId !== undefined) replacement.parentSemanticId = existing.parentSemanticId;
           working[existingIndex] = replacement;
         } else {
           working.push(replacement);
@@ -362,6 +403,7 @@ export function applyRepairSpec(nodes: SeedNode[], spec: DerivedRepairSpec): See
         const node = working.find((entry) => entry.semanticId === operation.target);
         if (!node || node.kind !== "mesh") throw new Error(`material repair target must be an existing mesh semantic: ${operation.target}`);
         node.material = {
+          ...node.material,
           ...(operation.color ? { color: operation.color } : {}),
           ...(operation.roughness !== undefined ? { roughness: operation.roughness } : {}),
           ...(operation.metalness !== undefined ? { metalness: operation.metalness } : {}),

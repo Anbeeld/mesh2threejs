@@ -10,11 +10,14 @@ export interface ThreeRenderSurface {
 
 export type RenderBackend = "auto" | "deterministic-cpu" | "three-webgl";
 
-export function renderCapture(input: { root: THREE.Object3D; snapshot: SceneSnapshot; profile: RenderProfile; camera: CaptureCamera; pass: CapturePass; backend?: RenderBackend; surface?: ThreeRenderSurface }): { frame: CaptureFrame; backend: Exclude<RenderBackend, "auto"> } {
+export function renderCapture(input: { root: THREE.Object3D; snapshot: SceneSnapshot; profile: RenderProfile; camera: CaptureCamera; pass: CapturePass; backend?: RenderBackend; surface?: ThreeRenderSurface; depthBuffer?: Float64Array }): { frame: CaptureFrame; backend: Exclude<RenderBackend, "auto"> } {
   const backend = input.backend ?? "auto";
   if (backend === "three-webgl" && !input.surface) throw new Error("three-webgl rendering requires a caller-provided browser or headless WebGL surface");
-  if (input.surface && backend !== "deterministic-cpu") return { frame: renderWithThreeWebGL(input.root, input.profile, input.camera, input.pass, input.surface), backend: "three-webgl" };
-  return { frame: rasterizeCapture(input.snapshot, input.profile, input.camera, input.pass), backend: "deterministic-cpu" };
+  if (input.surface && backend !== "deterministic-cpu") {
+    if (input.depthBuffer) throw new Error("comparison depth buffers require the deterministic CPU renderer");
+    return { frame: renderWithThreeWebGL(input.root, input.profile, input.camera, input.pass, input.surface), backend: "three-webgl" };
+  }
+  return { frame: rasterizeCapture(input.snapshot, input.profile, input.camera, input.pass, input.depthBuffer), backend: "deterministic-cpu" };
 }
 
 function makeCamera(profile: RenderProfile, capture: CaptureCamera): THREE.Camera {

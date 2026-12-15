@@ -171,23 +171,58 @@ function representationRows(oracle: SceneSnapshot, candidate: SceneSnapshot, con
   return rows;
 }
 
+// The generated mesh stores world-space Float32 positions. Compare every triangle
+// within its owner, including winding, so regrouping owners cannot hide a change.
+function sourceGeometryRows(oracle: SceneSnapshot, candidate: SceneSnapshot): GateRow[] {
+  const rows: GateRow[] = [];
+  for (const id of new Set([...Object.keys(oracle.components), ...Object.keys(candidate.components)])) {
+    const expected = oracle.components[id]?.triangleIndices;
+    const actual = candidate.components[id]?.triangleIndices;
+    let mismatch: string | undefined;
+    if (!expected || !actual || expected.length !== actual.length) {
+      mismatch = `expected ${expected?.length ?? "absent"}, got ${actual?.length ?? "absent"}`;
+    } else {
+      for (let i = 0; i < expected.length && !mismatch; i++) {
+        const before = (oracle.triangleSelection?.[expected[i]!] ?? expected[i]!) * 9;
+        const after = (candidate.triangleSelection?.[actual[i]!] ?? actual[i]!) * 9;
+        for (let j = 0; j < 9; j++) {
+          const source = Math.fround(oracle.triangleData.positions[before + j]!);
+          if (!Number.isFinite(source) || source !== Math.fround(candidate.triangleData.positions[after + j]!)) {
+            mismatch = `triangle ${i}, coordinate ${j} differs from the prepared geometry`;
+            break;
+          }
+        }
+      }
+    }
+    rows.push({ code: `style.source-geometry.${id}`, component: id, passed: !mismatch, score: mismatch ? 0 : 100,
+      severity: "critical", message: `${id} source triangles: ${mismatch ?? "all match at Float32 precision"}` });
+  }
+  return rows;
+}
+
 export function evaluateLowPolyStyle(oracle: SceneSnapshot, candidate: SceneSnapshot, contract: StyleContract, phase = oracle.metadata.name.toLowerCase().includes("tank") ? "style-fabrication" : "style-complexity"): GateReport {
   const rows = [...componentEnvelopeRows(oracle, candidate, contract), ...featureSizeRows(candidate, contract), ...representationRows(oracle, candidate, contract)];
+  const source = contract.id === "source-faithful";
+  if (source) rows.push(...sourceGeometryRows(oracle, candidate));
+  // The source preset's static maximum is the Uint32 snapshot index limit.
+  // Its actual triangle requirement comes from the prepared oracle.
   const complexity: Array<[string, number, number, number]> = [
-    ["triangles", candidate.triangleCount, contract.complexity.triangleTarget, contract.complexity.triangleMax],
+    ["triangles", candidate.triangleCount, source ? oracle.triangleCount : contract.complexity.triangleTarget,
+      source ? Math.min(oracle.triangleCount, contract.complexity.triangleMax) : contract.complexity.triangleMax],
     ["meshes", candidate.meshCount, contract.complexity.meshTarget, contract.complexity.meshMax],
     ["materials", candidate.materialCount, contract.complexity.materialTarget, contract.complexity.materialMax],
   ];
   for (const [name, actual, target, maximum] of complexity) {
-    const passed = actual <= maximum;
-    const score = actual <= target ? 100 : passed ? Math.max(1, 100 - ((actual - target) / Math.max(maximum - target, 1)) * 50) : 0;
+    const exact = source && name === "triangles";
+    const passed = actual <= maximum && (!exact || (actual === target && target > 0));
+    const score = !passed ? 0 : actual <= target ? 100 : Math.max(1, 100 - ((actual - target) / Math.max(maximum - target, 1)) * 50);
     rows.push({
       code: `style.complexity.${name}`,
       component: "whole-object",
       passed,
       score,
       severity: "major",
-      message: `${name}: ${actual}; target ${target}; maximum ${maximum}`,
+      message: exact ? `triangles: ${actual}; required exactly ${target} prepared triangles` : `${name}: ${actual}; target ${target}; maximum ${maximum}`,
       oracleValue: target,
       candidateValue: actual,
       deviation: actual - target,

@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
-import type { AuthorshipMode, CertificationLevel, ConstructionMode, GateReport, ProfileId } from "../types.js";
+import type { AuthorshipMode, CertificationLevel, ConstructionMode, GateReport, ProfileId, Workorder } from "../types.js";
 import type { AuthoredBinding } from "./authored-candidate.js";
 import type { StylizedAuthoringState } from "./authoring-state.js";
 import type { Route } from "./routing.js";
@@ -107,6 +107,8 @@ export interface DerivedBinding {
   manifestHash: string;
   generatedModuleHash: string;
   oraclePreparationIdentity: string;
+  /** Diagnostic guidance for this exact retained seed. Never gate evidence. */
+  workorders?: Workorder[];
 }
 
 export interface TaskState {
@@ -291,6 +293,27 @@ export function bindCandidate(state: TaskState, candidateHash: string): TaskStat
   return next;
 }
 
+function invalidateUnlockedEvidence(next: TaskState): void {
+  const lockedEvidenceIds = new Set(Object.values(next.locks).flatMap((lock) => lock.evidence.map((binding) => binding.id)));
+  invalidate(next, (evidence) => evidence.kind !== "registration" && !lockedEvidenceIds.has(evidence.id));
+  next.visualReviewStatus = "awaiting";
+}
+
+/** Mutates a cloned state when generated composition changes before its next measurement. */
+export function invalidateDerivedCandidate(next: TaskState): void {
+  invalidateUnlockedEvidence(next);
+  for (const phase of Object.keys(next.phaseGeometryHashes)) {
+    if (!next.locks[phase]) delete next.phaseGeometryHashes[phase];
+  }
+  clearCandidateIdentity(next);
+}
+
+function clearCandidateIdentity(next: TaskState): void {
+  next.candidateHash = null;
+  next.evaluationIdentity = null;
+  next.evaluationIdentityHash = null;
+}
+
 export function bindCandidatePhases(state: TaskState, candidateHash: string, phaseHashes: Record<string, string>, evaluationIdentity?: EvaluationIdentity): TaskState {
   const next = clone(state);
   for (const [phase, lock] of Object.entries(next.locks)) {
@@ -298,9 +321,7 @@ export function bindCandidatePhases(state: TaskState, candidateHash: string, pha
     if (!phaseHashes[phase] || phaseHashes[phase] !== lock.geometryHash) throw new Error(`candidate changes locked phase geometry: ${phase}; reopen it first`);
   }
   if (next.candidateHash && next.candidateHash !== candidateHash) {
-    const lockedEvidenceIds = new Set(Object.values(next.locks).flatMap((lock) => lock.evidence.map((binding) => binding.id)));
-    invalidate(next, (evidence) => evidence.kind !== "registration" && !lockedEvidenceIds.has(evidence.id));
-    next.visualReviewStatus = "awaiting";
+    invalidateUnlockedEvidence(next);
   }
   next.candidateHash = candidateHash;
   next.phaseGeometryHashes = { ...phaseHashes };
@@ -570,7 +591,9 @@ export function reopenPhase(state: TaskState, phase: string, reason: string): Ta
   // ated derivable phases no longer compose. `derivedBindings` also carries repair-spec
   // binding records — those are user-authored input and survive (D5), as do generated
   // bindings of still-valid earlier phases.
-  for (const affected of invalidated) delete next.derivedBindings[`${GENERATED_DIRECTORY}/${affected}.mjs`];
+  const removed = invalidated.map((affected) => `${GENERATED_DIRECTORY}/${affected}.mjs`).filter((key) => next.derivedBindings[key]);
+  for (const key of removed) delete next.derivedBindings[key];
+  if (removed.length) clearCandidateIdentity(next);
   next.reopens.push({ phase, reason: reason.trim(), invalidated, reopenedAt: new Date().toISOString() });
   return next;
 }

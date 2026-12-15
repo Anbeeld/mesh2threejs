@@ -5,7 +5,7 @@
   "operators": ["adaptive-orthographic-curves","attachments","bounds-robust","connectivity","critical-semantics","physical-orientation","style-contract","complexity-budget"],
   "phases": [
     {"id":"oracle-registration","dependsOn":[],"owner":"oracle","requiredGates":["registration.complete"]},
-    {"id":"primary-mass","dependsOn":["oracle-registration"],"owner":"builder","requiredGates":["dimensions.robust","orientation.physical","silhouette.views"]},
+    {"id":"primary-mass","dependsOn":["oracle-registration"],"owner":"builder","derivable":true,"requiredGates":["dimensions.robust","orientation.physical","silhouette.views"]},
     {"id":"attachments","dependsOn":["primary-mass"],"owner":"builder","requiredGates":["attachments.contract"]},
     {"id":"identity-features","dependsOn":["attachments"],"owner":"builder","requiredGates":["semantics.critical"]},
     {"id":"style-complexity","dependsOn":["identity-features"],"owner":"builder","requiredGates":["connectivity.contract","style.contract","style.complexity"]},

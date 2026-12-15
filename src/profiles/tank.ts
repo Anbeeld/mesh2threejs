@@ -16,6 +16,7 @@ import {
 } from "../core/measurement.js";
 import { deriveCanonicalFrame, rasterizeCapture, standardRenderProfile } from "../core/render.js";
 import { filterSnapshot } from "./generic.js";
+import { criticalFeatureRow } from "../core/critical-feature.js";
 import { sceneTriangleAt } from "../core/geometry.js";
 import { measureGunGeometry } from "../core/gun-metrics.js";
 import type { PerformanceRecorder } from "../core/performance.js";
@@ -1185,17 +1186,7 @@ export function evaluateTankProfile(oracle: SceneSnapshot, candidate: SceneSnaps
 
   if (globalOnly) {
     for (const feature of Object.values(oracle.components).filter((component) => component.critical)) {
-      const present = Boolean(candidate.components[feature.id]);
-      rows.push({
-        code: `critical-feature.${feature.id}`,
-        component: feature.id,
-        passed: present,
-        score: present ? 100 : 0,
-        severity: "critical",
-        message: present ? `${feature.id} retained` : `restore major identity feature ${feature.id}`,
-        oracleValue: "present",
-        candidateValue: present ? "present" : "missing",
-      });
+      rows.push(criticalFeatureRow(oracle, candidate, feature.id, "fittings-articulation"));
     }
     if (options.authoritativeDimensions) {
       const body = measureRobustBounds(candidate, { exclude: /(antenna|aerial|whip|gun)/iu });

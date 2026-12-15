@@ -22,6 +22,7 @@ import { selectRepairGroup } from "./core/compare.js";
 import { createEvaluationIdentity, EVALUATOR_VERSION, evaluationIdentityHash, MEASUREMENT_VERSION, optionalContractHash } from "./core/identity.js";
 import { loadStyleContract } from "./styles/low-poly.js";
 import { derivePhaseSeed, trustedGeneratedAuditOptions } from "./core/derive.js";
+import { activeSeedDiagnostics } from "./core/derivation.js";
 import { phaseSemanticScope, protectedSourceSemantics } from "./core/phase-compose.js";
 import { snapshotScene } from "./core/geometry.js";
 import { assertAssemblyCoverage, evaluateAssemblyCoverage } from "./core/assembly.js";
@@ -163,7 +164,7 @@ async function latestSequentialFile(parent: string, prefix: string): Promise<str
 }
 
 const HELP = `mesh2threejs commands:
-  init WORKSPACE --id ID --goal TEXT --profile tank|generic [--ref PATH ...] [--oracle GLB] [--reference-mode copy|external] [--authorship derived|independent]
+  init WORKSPACE --id ID --goal TEXT --profile tank|generic [--ref PATH ...] [--oracle GLB] [--reference-mode copy|external] [--authorship derived|independent] [--triangle-budget N | --fidelity source] [--critical-semantics ID[,ID] | --subject-contract PATH]
   migrate WORKSPACE [--oracle GLB] [--reference-mode copy|external]
   rebind WORKSPACE
   status WORKSPACE|STATE.json
@@ -214,6 +215,11 @@ export async function runCli(argv: string[], io: CliIo = { stdout: console.log, 
       return 0;
     }
     const parsed = parseOptions(args);
+    for (const key of ["triangle-budget", "fidelity", "critical-semantics"]) {
+      if (!parsed.optionValues[key]) continue;
+      if (command !== "init") throw new Error(`--${key} must be bound at init`);
+      if (parsed.optionValues[key].length !== 1) throw new Error(`--${key} must be specified once`);
+    }
     switch (command) {
       case "init": {
         const profile = required(parsed.options, "profile");
@@ -224,11 +230,19 @@ export async function runCli(argv: string[], io: CliIo = { stdout: console.log, 
         if (referenceMode !== "copy" && referenceMode !== "external") throw new Error("--reference-mode must be copy or external");
         const authorship = parsed.options.authorship;
         if (authorship !== undefined && authorship !== "derived" && authorship !== "independent") throw new Error("--authorship must be derived or independent");
+        const budget = parsed.options["triangle-budget"];
+        if (budget !== undefined && !/^\d+$/u.test(budget)) throw new Error("--triangle-budget must be a positive integer");
+        const fidelity = parsed.options.fidelity;
+        if (fidelity !== undefined && fidelity !== "source") throw new Error("--fidelity must be source");
+        const criticalSemantics = parsed.options["critical-semantics"]?.split(",").map((id) => id.trim());
         const result = await initializeWorkspace(workspace, {
           id: required(parsed.options, "id"),
           goal: required(parsed.options, "goal"),
           profile,
-          style: parsed.options.style ?? "low-poly-faithful",
+          ...(parsed.options.style !== undefined ? { style: parsed.options.style } : {}),
+          ...(budget !== undefined ? { triangleBudget: Number(budget) } : {}),
+          ...(fidelity ? { fidelity } : {}),
+          ...(criticalSemantics ? { criticalSemantics } : {}),
           certification: parsed.options.certification === "exact-real" ? "exact-real" : "oracle-relative",
           references: parsed.optionValues.ref ?? [],
           ...(parsed.options.oracle ? { oracle: parsed.options.oracle } : {}),
@@ -236,7 +250,7 @@ export async function runCli(argv: string[], io: CliIo = { stdout: console.log, 
           ...(parsed.optionValues["doc-ref"]?.length ? { documents: parsed.optionValues["doc-ref"] } : {}),
           referenceMode,
           ...(parsed.options.model ? { model: parsed.options.model } : {}),
-          ...(parsed.options["subject-contract"] ? { subjectContract: parsed.options["subject-contract"] } : {}),
+          ...(parsed.options["subject-contract"] !== undefined ? { subjectContract: required(parsed.options, "subject-contract") } : {}),
           ...(authorship ? { authorshipMode: authorship } : {}),
         });
         io.stdout(json({ status: "initialized", taskId: required(parsed.options, "id"), ...result }));
@@ -540,7 +554,7 @@ export async function runCli(argv: string[], io: CliIo = { stdout: console.log, 
           sourceOriginalPath: oracleRecord.originalPath,
           referenceMode: oracleRecord.mode,
           preparedPath: createWorkspaceResolver(workspace.root).toProjectPath(workspace.layout.internal.preparedOracle),
-          ...(stateProfile ? { exclusionPolicy: protectedSourceSemantics(stateProfile) } : {}),
+          ...(stateProfile ? { exclusionPolicy: protectedSourceSemantics(stateProfile, workspace.project.criticalSemantics) } : {}),
         } : config);
         await mkdir(dirname(outputPath), { recursive: true });
         await writeFile(outputPath, `${json(manifest)}\n`, { flag: "wx" });
@@ -574,7 +588,7 @@ export async function runCli(argv: string[], io: CliIo = { stdout: console.log, 
         const repaired = await repairPreparedOracle(manifest, workspace ? {
           ...config,
           preparedPath: `.mesh2threejs/oracle/prepared-repair-${manifest.repairHistory.length + 1}.json`,
-          ...(stateProfile ? { exclusionPolicy: protectedSourceSemantics(stateProfile) } : {}),
+          ...(stateProfile ? { exclusionPolicy: protectedSourceSemantics(stateProfile, workspace.project.criticalSemantics) } : {}),
         } : config, workspace?.root);
         const outputPath = workspace?.layout.internal.oracleManifest ?? resolve(required(parsed.options, "out"));
         await writeFile(outputPath, `${json(repaired)}\n`, workspace ? undefined : { flag: "wx" });
@@ -591,6 +605,7 @@ export async function runCli(argv: string[], io: CliIo = { stdout: console.log, 
         let manifest: OracleManifest;
         let preparationIdentity: string;
         if (workspace) {
+          assertDevelopmentWorkspace(workspace);
           const preparation = await verifyWorkspaceOraclePreparation(workspace);
           manifest = preparation.manifest;
           preparationIdentity = preparation.binding.identity;
@@ -603,7 +618,12 @@ export async function runCli(argv: string[], io: CliIo = { stdout: console.log, 
         const registrationProfile = (workspace?.project.profile ?? parsed.options.profile) as "tank" | "generic" | undefined;
         if (registrationProfile !== undefined && registrationProfile !== "tank" && registrationProfile !== "generic") throw new Error("--profile must be tank or generic");
         const oracle = await loadPreparedOracle(manifest, workspace?.root);
-        const evidence = verifyOracleRegistration(oracle, expectation, { ...(registrationProfile ? { profile: registrationProfile } : {}), ...(manifest.scaleAuthority ? { scaleAuthority: manifest.scaleAuthority } : {}) });
+        const criticalSemantics = workspace?.project.criticalSemantics;
+        const evidence = verifyOracleRegistration(oracle, expectation, {
+          ...(registrationProfile ? { profile: registrationProfile } : {}),
+          ...(manifest.scaleAuthority ? { scaleAuthority: manifest.scaleAuthority } : {}),
+          ...(criticalSemantics ? { criticalSemantics } : {}),
+        });
         // Source assembly coverage is part of registration (§11.4): unresolved significant
         // geometry under mapped critical assemblies fails the registration gate outright.
         const assemblyCoverage = registrationProfile === "tank" ? evaluateAssemblyCoverage(oracle, "tank") : undefined;
@@ -618,7 +638,7 @@ export async function runCli(argv: string[], io: CliIo = { stdout: console.log, 
           if (!stateOption || !artifactOption) throw new Error("registration state recording requires both --state and --artifact");
           const statePath = resolve(stateOption);
           let state = bindOracle(await loadTaskState(statePath), fingerprintScene(oracle));
-          const registrationConfigHash = sha256(canonicalJson({ expectation, oraclePreparation: preparationIdentity }));
+          const registrationConfigHash = sha256(canonicalJson({ expectation, oraclePreparation: preparationIdentity, criticalSemantics }));
           state = bindEvidenceConfig(state, "registration", registrationConfigHash, "registration expectation changed");
           const artifact = createWorkflowGateEvidenceArtifact({ id: registrationRun?.id ?? "registration", kind: "registration", phase: "oracle-registration", oracleHash: state.oracleHash!, candidateHash: null, profileContractHash: state.profileContractHash, styleContractHash: state.styleContractHash, evaluationIdentityHash: null, configHash: registrationConfigHash, gateCode: "registration.complete", passed: registrationPassed, summary: registrationPassed ? "reference registration passed" : `reference registration failed${assemblyCoverage && !assemblyCoverage.passed ? `: ${assemblyCoverage.unresolved.length} significant source mesh(es) lack phase ownership` : ""}`, details: { registration: evidence, ...(assemblyCoverage ? { assemblyCoverage } : {}) } });
           const artifactPath = resolve(artifactOption);
@@ -660,7 +680,7 @@ export async function runCli(argv: string[], io: CliIo = { stdout: console.log, 
         const quality = parsed.options.quality;
         if (quality !== undefined && !["aggressive", "balanced", "conservative"].includes(quality)) throw new Error("--quality must be aggressive, balanced, or conservative");
         const result = await derivePhaseSeed(workspaceInput, { ...(quality ? { quality: quality as "aggressive" | "balanced" | "conservative" } : {}), backend: developmentSandboxBackend() });
-        io.stdout(json({ status: result.status, phase: result.phase, operator: result.operator, tiers: result.tiers, ...(result.generatedModule ? { generatedModule: result.generatedModule } : {}), ...(result.manifest ? { manifest: result.manifest } : {}), ...(result.selected ? { selected: result.selected } : {}), wiring: result.wiring ?? undefined, ...(result.note ? { note: result.note } : {}) }));
+        io.stdout(json(result));
         return result.status === "seed-passing" ? 0 : 4;
       }
       case "gate": {
@@ -819,24 +839,27 @@ export async function runCli(argv: string[], io: CliIo = { stdout: console.log, 
         const workspace = workspaceInput ? await resumeWorkspace(workspaceInput) : undefined;
         if (parsed.flags.has("quick")) {
           if (!workspace) throw new Error("render --quick requires a workspace path");
+          assertDevelopmentWorkspace(workspace);
           const requestedPhase = parsed.options.phase;
           if (requestedPhase && requestedPhase !== "active") throw new Error("--phase must be \"active\" for quick diagnostics");
           const manifestQuick = (await verifyWorkspaceOraclePreparation(workspace)).manifest;
           const oracleQuick = await loadPreparedOracle(manifestQuick, workspace.root);
+          const auditOptions = await trustedGeneratedAuditOptions(workspace);
+          const diagnostic = await activeSeedDiagnostics(workspace, auditOptions.trustedGeneratedModules);
           const candidateIdentityQuick = await inspectWorkspaceCandidateViaExecutor({
             workspaceRoot: workspace.root,
             modelEntryPath: workspace.resolved.model,
             boundaryRoot: resolve(workspace.root, "model"),
             poses: [neutralPoseForProfile(workspace.project.profile)],
-            auditOptions: await trustedGeneratedAuditOptions(workspace),
+            auditOptions,
           });
-          if (candidateIdentityQuick.candidateHash !== workspace.state.candidateHash) throw new Error("current workspace candidate differs from gated candidate; rerun gate before rendering");
+          if (!diagnostic && candidateIdentityQuick.candidateHash !== workspace.state.candidateHash) throw new Error("current workspace candidate differs from gated candidate; rerun gate before rendering");
           const resultQuick = await performQuickDiagnosticRun(workspace, manifestQuick, oracleQuick, candidateIdentityQuick, candidateIdentityQuick.neutralRoot);
           io.stdout(json({
             status: "quick-diagnostic-captured",
             directory: storedArtifactPath(resultQuick.directory, workspace.root),
             manifest: storedArtifactPath(resultQuick.manifestPath, workspace.root),
-            views: ["side", "front", "perspective"],
+            views: resultQuick.boards.map((board) => board.cameraId),
             boards: resultQuick.boards.map((board) => storedArtifactPath(board.path, workspace.root)),
             note: "builder diagnostic only; never satisfies visual.review and records no evidence",
           }));
@@ -973,9 +996,16 @@ export async function runCli(argv: string[], io: CliIo = { stdout: console.log, 
         const inputPath = parsed.positional[0];
         if (!inputPath) throw new Error("workorders requires a workspace or evaluation report path");
         const workspace = await optionalWorkspace(inputPath);
-        const reportPath = workspace ? await latestSequentialFile(workspace.layout.internal.reports, "gate") : resolve(inputPath);
         const phase = parsed.options.phase ?? workspace?.state.activePhase;
         if (!phase) throw new Error("workorders report mode requires --phase");
+        if (workspace?.state.authorshipMode === "derived" && workspace.state.candidateHash === null) {
+          const diagnostics = phase === workspace.state.activePhase
+            ? await activeSeedDiagnostics(workspace, (await trustedGeneratedAuditOptions(workspace)).trustedGeneratedModules)
+            : null;
+          io.stdout(json({ phase, ...diagnostics, workorders: diagnostics?.workorders ?? [] }));
+          return 0;
+        }
+        const reportPath = workspace ? await latestSequentialFile(workspace.layout.internal.reports, "gate") : resolve(inputPath);
         const report = JSON.parse(await readFile(reportPath, "utf8")) as { deterministic?: { workorders?: unknown[] }; style?: { workorders?: unknown[] }; workorders?: unknown[] };
         const workorders = [...(report.workorders ?? []), ...(report.deterministic?.workorders ?? []), ...(report.style?.workorders ?? [])] as Parameters<typeof selectRepairGroup>[0];
         io.stdout(json({ phase, report: storedArtifactPath(reportPath, workspace?.root), workorders: selectRepairGroup(workorders, phase) }));

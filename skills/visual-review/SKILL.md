@@ -9,6 +9,8 @@ Read the workspace `.mesh2threejs/state.json`, the selected profile rubric, and 
 
 Inspect beauty, alpha, semantic-ID, depth, normal, and material-ID passes, matched comparison boards, turntable views, and sampled articulation evidence. Report concrete region/view findings with severity, expected correction, and the earliest phase to reopen.
 
+Inspect the overlap panel on every full side, front and plan board. Blue denotes missing geometry, orange excess, gray shared coverage within tolerance and yellow a depth difference. Match each `comparisonBoards` entry by `cameraId` in `render-manifest.json`. Check its depth error even if silhouette IoU is perfect. These metrics guide inspection without an automatic approval threshold. Trace the worst discrepancy to a named part and check the perpendicular views, isolated critical-feature measurements and attachment contacts. See [the comparison guide](../../docs/oracle-fidelity.md).
+
 Do not edit any artifact. Do not pass a packet from deterministic rows alone. If this host cannot provide genuine image inspection, return `awaiting-visual-review`; a separate process or replay is not a substitute.
 
 ## Review authority split

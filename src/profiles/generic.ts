@@ -4,6 +4,7 @@ import { checkAttachments, countConnectedIslands, measureBounds, measureRobustBo
 import { deriveCanonicalFrame, rasterizeCapture, standardRenderProfile } from "../core/render.js";
 import { selectSnapshotComponents } from "../core/geometry.js";
 import { getProfileContract } from "../core/contracts.js";
+import { criticalFeatureRow } from "../core/critical-feature.js";
 
 export interface GenericSubjectContract {
   requiredSemantics?: string[];
@@ -97,20 +98,13 @@ function silhouetteRows(oracle: SceneSnapshot, candidate: SceneSnapshot): GateRo
   });
 }
 
-function criticalRows(oracle: SceneSnapshot, candidate: SceneSnapshot): GateRow[] {
-  return Object.values(oracle.components).filter((component) => component.critical).map((component) => {
-    const present = Boolean(candidate.components[component.id]);
-    return {
-      code: `critical-feature.${component.id}`,
-      component: component.id,
-      passed: present,
-      score: present ? 100 : 0,
-      severity: "critical",
-      message: present ? `${component.id} is present` : `restore critical feature ${component.id}`,
-      oracleValue: "present",
-      candidateValue: present ? "present" : "missing",
-    };
-  });
+function criticalRows(oracle: SceneSnapshot, candidate: SceneSnapshot, contract: GenericSubjectContract): GateRow[] {
+  const ids = new Set(contract.criticalSemantics);
+  const { critical } = getProfileContract("generic").semantics;
+  for (const component of Object.values(oracle.components)) {
+    if (component.critical || component.role === "identity-feature" || critical.includes(component.id)) ids.add(component.id);
+  }
+  return [...ids].map((id) => criticalFeatureRow(oracle, candidate, id, "identity-features"));
 }
 
 function primaryAttachment(snapshot: SceneSnapshot): Array<{ child: string; parent: string; maxGap: number }> {
@@ -227,16 +221,19 @@ export function evaluateGenericProfile(oracle: SceneSnapshot, candidate: SceneSn
     deviation: check.gap - check.maxGap,
   }));
   const declaredSemantics = (contract.requiredSemantics ?? []).map((id): GateRow => ({ code: `semantic.${id}`, component: id, passed: Boolean(candidate.components[id]), score: candidate.components[id] ? 100 : 0, severity: "critical", message: candidate.components[id] ? `${id} semantic is present` : `restore declared semantic ${id}` }));
-  const declaredCritical = (contract.criticalSemantics ?? []).map((id): GateRow => ({ code: `critical-feature.${id}`, component: id, passed: Boolean(candidate.components[id]), score: candidate.components[id] ? 100 : 0, severity: "critical", message: candidate.components[id] ? `${id} is present` : `restore declared critical feature ${id}` }));
+  const anchors = !options.phases || options.phases.has("identity-features") ? criticalRows(oracle, candidate, contract) : [];
   const sectionRows = (contract.sections ?? []).map((section): GateRow => {
+    const axis = section.axis === "x" ? 0 : section.axis === "y" ? 1 : 2;
     const captureSection = (snapshot: SceneSnapshot) => {
       const bounds = measureBounds(snapshot);
-      const axis = section.axis === "x" ? 0 : section.axis === "y" ? 1 : 2;
       const position = bounds.min[axis] + bounds.size[axis] * section.fraction;
-      return measureSection(snapshot, { axis: section.axis, position, thickness: Math.max(bounds.size[axis] / 200, 1e-6), ...(section.semanticIds ? { semanticIds: section.semanticIds } : {}) });
+      // Sample the actual cut. Nearby vertices in a finite slab vary with tessellation.
+      return measureSection(snapshot, { axis: section.axis, position, thickness: 0, ...(section.semanticIds ? { semanticIds: section.semanticIds } : {}) });
     };
     const expected = captureSection(oracle); const actual = captureSection(candidate);
-    const error = Math.max(...[0, 1, 2].map((axis) => Math.abs(actual.size[axis]! - expected.size[axis]!) / Math.max(expected.size[axis]!, 1e-9)));
+    if (!expected.sampleCount || !actual.sampleCount) return { code: `section.${section.id}`, component: section.id, passed: false, score: 0, severity: "critical", message: `${section.id} has no ${expected.sampleCount ? "candidate" : "oracle"} section samples` };
+    const inPlane = [0, 1, 2].filter((index) => index !== axis);
+    const error = Math.max(...inPlane.map((index) => Math.abs(actual.size[index]! - expected.size[index]!) / Math.max(expected.size[index]!, 1e-9)));
     return { code: `section.${section.id}`, component: section.id, passed: error <= section.tolerance, score: Math.max(0, 100 - error * 1000), severity: "critical", message: `${section.id} section error ${(error * 100).toFixed(2)}%`, normalizedDeviation: error };
   });
   const landmarkRows = (contract.landmarks ?? []).map((landmark): GateRow => {
@@ -253,10 +250,11 @@ export function evaluateGenericProfile(oracle: SceneSnapshot, candidate: SceneSn
     const axis = { x: 0, y: 1, z: 2 }[item.axis] as 0 | 1 | 2;
     const expected = Object.values(oracle.components).filter((component) => component.role === item.role).sort((a, b) => a.bounds.center[axis] - b.bounds.center[axis]);
     const actual = Object.values(candidate.components).filter((component) => component.role === item.role).sort((a, b) => a.bounds.center[axis] - b.bounds.center[axis]);
-    const passed = expected.length === actual.length && expected.every((component, index) => Math.abs(component.bounds.center[axis] - actual[index]!.bounds.center[axis]) <= item.tolerance);
+    const passed = expected.length > 0 && expected.length === actual.length && expected.every((component, index) => Math.abs(component.bounds.center[axis] - actual[index]!.bounds.center[axis]) <= item.tolerance);
     return { code: `repeat.${item.role}`, component: item.role, passed, score: passed ? 100 : 0, severity: "critical", message: `${item.role} repeat count/order ${actual.length}/${expected.length}` };
   });
-  const rows = [...dimensions, orientation, ...silhouetteRows(oracle, candidate), ...semanticRows(oracle, candidate), ...attachments, ...criticalRows(oracle, candidate), ...declaredSemantics, ...declaredCritical, ...sectionRows, ...landmarkRows, ...connectivityRows, ...repeatRows];
+  const measurements = [...sectionRows, ...landmarkRows, ...repeatRows].map((row) => ({ ...row, phase: "identity-features" }));
+  const rows = [...dimensions, orientation, ...silhouetteRows(oracle, candidate), ...semanticRows(oracle, candidate), ...attachments, ...anchors, ...declaredSemantics, ...measurements, ...connectivityRows];
   const scopedRows = options.phases ? rows.filter((row) => !row.phase || options.phases!.has(row.phase)) : rows;
   return {
     profile: "generic",

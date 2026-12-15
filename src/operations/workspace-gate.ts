@@ -29,7 +29,6 @@ import { getProfileContract, profileContractHash } from "../core/contracts.js";
 import { createEvaluationIdentity, EVALUATOR_VERSION, evaluationIdentityHash, MEASUREMENT_VERSION, optionalContractHash } from "../core/identity.js";
 import { trustedGeneratedAuditOptions } from "../core/derive.js";
 import { loadStyleContract } from "../styles/low-poly.js";
-import type { GenericSubjectContract } from "../profiles/generic.js";
 import type { ProfileId } from "../types.js";
 
 /**
@@ -170,8 +169,7 @@ export async function computeWorkspaceGate(workspace: ResumedWorkspace, options:
   const manifest: OracleManifest = preparation.manifest;
   const preparationIdentity = preparation.binding.identity;
   const profile = workspace.project.profile;
-  const subjectContractPath = workspace.resolved.subjectContract ? await readFile(resolve(workspace.resolved.subjectContract), 'utf8') : undefined;
-  const subjectContract = subjectContractPath ? (JSON.parse(subjectContractPath) as GenericSubjectContract) : undefined;
+  const subjectContract = workspace.subjectContract;
   const isGlobal = options.isGlobal ?? false;
   const activePhase = workspace.state.activePhase;
   const profileContract = getProfileContract(profile);
@@ -185,7 +183,7 @@ export async function computeWorkspaceGate(workspace: ResumedWorkspace, options:
         workspaceRoot: workspace.root,
         authoredBindings: workspace.state.authoredBindings ?? {},
       }) }
-    : await trustedGeneratedAuditOptions(workspace, preparationIdentity);
+    : await trustedGeneratedAuditOptions(workspace, preparationIdentity, "gate");
   // Trusted derived runs pin the exact expected graph bytes BEFORE execution (§2.2–§2.3):
   // scaffold scaffold bytes plus a registry regenerated from the currently bound phases.
   // Trusted stylized runs pin the authored scaffold + authored registry equivalently.

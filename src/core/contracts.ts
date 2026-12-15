@@ -18,6 +18,8 @@ interface RuntimeGateBinding {
   source: "deterministic" | "articulation" | "style" | "workflow";
   exact?: string[];
   prefixes?: string[];
+  /** Subject measurements have their own tolerances. Keep their scores in the raw report. */
+  predicatePrefixes?: string[];
   allowEmpty?: boolean;
   excludePrefixes?: string[];
 }
@@ -52,7 +54,7 @@ export const RUNTIME_GATE_BINDINGS: Record<string, RuntimeGateBinding> = {  "reg
   "dimensions.robust": { operator: "bounds-robust", source: "deterministic", prefixes: ["dimensions."] },
   "silhouette.views": { operator: "adaptive-orthographic-curves", source: "deterministic", prefixes: ["silhouette."] },
   "attachments.contract": { operator: "attachments", source: "deterministic", prefixes: ["attachment."], allowEmpty: true },
-  "semantics.critical": { operator: "critical-semantics", source: "deterministic", prefixes: ["semantic.", "critical-feature."] },
+  "semantics.critical": { operator: "critical-semantics", source: "deterministic", prefixes: ["semantic.", "critical-feature."], predicatePrefixes: ["section.", "landmark.", "repeat."] },
   "connectivity.contract": { operator: "connectivity", source: "deterministic", prefixes: ["connectivity."] },
   "style.contract": { operator: "style-contract", source: "style", prefixes: ["style."], excludePrefixes: ["style.complexity."] },
   "style.complexity": { operator: "complexity-budget", source: "style", prefixes: ["style.complexity."] },
@@ -164,8 +166,10 @@ export function evaluateProfileContractGates(
     const evaluatedViews = new Set(selected.flatMap((row) => row.viewsEvaluated ?? (row.view ? [row.view] : [])));
     const missingViews = (gate.views ?? []).filter((view) => !evaluatedViews.has(view));
     const hasEvidence = selected.length > 0 || binding.allowEmpty === true;
-    const score = selected.length ? Math.min(...selected.map((row) => row.score)) : hasEvidence ? 100 : 0;
-    const passed = hasEvidence && selected.every((row) => row.passed) && score >= gate.threshold && missingViews.length === 0;
+    const predicates = binding.predicatePrefixes;
+    const failedPredicate = predicates && available.find((row) => !row.passed && predicates.some((prefix) => row.code.startsWith(prefix)));
+    const score = failedPredicate ? 0 : selected.length ? Math.min(...selected.map((row) => row.score)) : hasEvidence ? 100 : 0;
+    const passed = hasEvidence && !failedPredicate && selected.every((row) => row.passed) && score >= gate.threshold && missingViews.length === 0;
     rows.push({
       code: gate.code,
       phase: gate.phase,
@@ -173,7 +177,7 @@ export function evaluateProfileContractGates(
       passed,
       score,
       severity: gate.required ? "critical" : "major",
-      message: missingViews.length
+      message: failedPredicate ? failedPredicate.message : missingViews.length
         ? `${gate.code} did not evaluate required views: ${missingViews.join(", ")}`
         : hasEvidence ? `${gate.code} runtime evidence floor ${score.toFixed(1)}; required ${gate.threshold}` : `${gate.code} emitted no runtime evidence`,
       oracleValue: gate.threshold,
@@ -182,12 +186,14 @@ export function evaluateProfileContractGates(
       ...(gate.views ? { viewsEvaluated: [...evaluatedViews].sort() } : {}),
     });
   }
+  const details = contract.id === "generic" && contract.gates.some((gate) => gate.code === "semantics.critical")
+    ? (input.deterministic ?? []).filter((row) => row.phase === "identity-features") : [];
   return {
     profile: contract.id,
     passed: rows.every((row) => row.passed),
     score: rows.length ? Math.min(...rows.map((row) => row.score)) : 100,
     rows,
-    workorders: rowsToWorkorders(rows),
+    workorders: [...rowsToWorkorders(details), ...rowsToWorkorders(rows)],
   };
 }
 

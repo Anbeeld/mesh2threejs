@@ -176,7 +176,7 @@ function edge(ax: number, ay: number, bx: number, by: number, px: number, py: nu
   return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
 }
 
-export function rasterizeCapture(snapshot: SceneSnapshot, profile: RenderProfile, camera: CaptureCamera, pass: CapturePass): CaptureFrame {
+export function rasterizeCapture(snapshot: SceneSnapshot, profile: RenderProfile, camera: CaptureCamera, pass: CapturePass, depthBuffer?: Float64Array): CaptureFrame {
   if (!profile.passes.includes(pass)) throw new Error(`capture pass is not enabled: ${pass}`);
   const { width, height } = profile.renderer;
   const data = new Uint8Array(width * height * 4);
@@ -184,7 +184,9 @@ export function rasterizeCapture(snapshot: SceneSnapshot, profile: RenderProfile
   for (let pixel = 0; pixel < width * height; pixel += 1) {
     data.set(background, pixel * 4);
   }
-  const zbuffer = new Float64Array(width * height);
+  // Review overlays reuse the exact visibility and unquantized depth of the beauty pass.
+  const zbuffer = depthBuffer ?? new Float64Array(width * height);
+  if (zbuffer.length !== width * height) throw new Error("depth buffer dimensions differ from capture");
   zbuffer.fill(Number.POSITIVE_INFINITY);
   const basis = cameraBasis(camera);
 
@@ -207,7 +209,11 @@ export function rasterizeCapture(snapshot: SceneSnapshot, profile: RenderProfile
         const w1 = edge(c.x, c.y, a.x, a.y, px, py) / area;
         const w2 = 1 - w0 - w1;
         if (w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9) continue;
-        const depth = w0 * a.depth + w1 * b.depth + w2 * c.depth;
+        // Screen-space barycentric weights interpolate reciprocal camera depth
+        // under perspective, and camera depth itself under orthographic projection.
+        const depth = camera.projection === "perspective"
+          ? 1 / (w0 / a.depth + w1 / b.depth + w2 / c.depth)
+          : w0 * a.depth + w1 * b.depth + w2 * c.depth;
         const offset = y * width + x;
         if (depth >= (zbuffer[offset] ?? Number.POSITIVE_INFINITY)) continue;
         zbuffer[offset] = depth;

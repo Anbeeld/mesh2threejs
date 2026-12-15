@@ -15,13 +15,20 @@ DEVELOPMENT-ONLY. They refuse any workspace bound to a trusted run
 approval, viewer start approval, and non-default policy creation are human/admin
 operations executed by the trusted broker (`src/broker/server.ts`), which verifies
 toolchain bytes and owns the canonical authority record outside the workspace.
+
 ### Trusted broker operations
 
-For a workspace bound to a trusted run, use the broker operation API (never low-level CLI
-mutations): `begin-run`, `onboard-oracle`, `repair-oracle`, `register`, `oracle-sanity`,
-`derive`, `gate`, `lock`, `reopen`, `review-ready`, and — through the human/admin channel
-only — `approve-review`, `approve-viewer-start`, `viewer-start`, `trusted-finalize`.
-Geometry repair is declarative data: write `model/repairs/<phase>.json` against
-`schemas/derived-repair.v1.json`; derive validates and compiles it. Executable repair
-modules are refused in trusted derived runs. A gate failure means repair geometry or
-diagnose the oracle/semantic mapping; it never authorizes weakening the gate.
+For a certifiable run the admin calls `create-workspace-run` (`createWorkspaceRun` in the client) with `workspaceRoot`, `goal` and `oraclePath`. The goal determines the profile. Optional fields include `workspaceId`, `images` and `constructionMode`. Use these additional [geometry options](../docs/oracle-fidelity.md) at intake.
+
+| Broker field | Unbound CLI `init` equivalent | Constraint |
+| --- | --- | --- |
+| `triangleBudget: 5600` | `--triangle-budget 5600` | Positive whole-model ceiling, subject to the style maximum |
+| `fidelity: "source"` | `--fidelity source` | Rigid generic derived GLB only, mutually exclusive with a budget |
+| `criticalSemantics: ["handle", "rim"]` | `--critical-semantics handle,rim` | Additional mapped generic derived anchors, one list of unique IDs |
+
+Only development `init` accepts a full `--subject-contract PATH` in place of `--critical-semantics`. A builder-prepared `begin-run` cannot certify.
+
+1. Use `status` and `next` to resume. For registration use `probe`, `onboard-oracle`, `register` and `lock`. Run `oracle-sanity` before locking tank registration. Use `repair-oracle` only for evidenced preparation errors.
+2. In each derivable phase call `derive`. If it returns `seed-diagnostic-overbudget` or `seed-retained-failing`, inspect its workorders and use `render-quick` before repairing. Generic and explicitly budgeted tank builds require a passing seed for gating. Compile declarative repairs in `model/repairs/<phase>.json` against [the repair schema](../schemas/derived-repair.v1.json) by rerunning `derive`. Executable repairs are refused.
+3. After `seed-passing`, run `gate` and inspect `render-quick`. Use `workorders` to diagnose failures. Only `lock` with current passing gate evidence. Use `reopen` with a reason before changing locked geometry. Never weaken a gate.
+4. Use `review-ready` for full review evidence. Quick captures are diagnostic only. The human/admin channel controls `approve-review`, `approve-viewer-start`, `viewer-start` and `trusted-finalize`. The optional viewer requires explicit permission.

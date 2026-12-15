@@ -7,9 +7,10 @@ import { MeshoptSimplifier } from "meshoptimizer";
 import type { ResumedWorkspace } from "./workspace.js";
 import { MODEL_DERIVED_SCAFFOLD, MODEL_SCAFFOLD, verifyWorkspaceOraclePreparation } from "./workspace.js";
 import { loadPreparedOracle } from "./oracle.js";
-import { loadTaskState, saveTaskState } from "./state.js";
+import { invalidateDerivedCandidate, loadTaskState, saveTaskState } from "./state.js";
 import { canonicalJson, sha256 } from "./hashing.js";
 import { snapshotScene } from "./geometry.js";
+import { isNonSubject } from "./disposition.js";
 import { measureBounds, measureWheelRadialProfile } from "./measurement.js";
 import { requiredPosesForProfile, neutralPoseForProfile } from "./orchestration.js";
 import { getProfileContract } from "./contracts.js";
@@ -27,6 +28,7 @@ import {
   repairBinding,
   verifyDerivedLineage,
   type DerivationManifest,
+  type TrustedGeneratedModule,
 } from "./derivation.js";
 import { applyRepairSpec, validateRepairSpec, type DerivedRepairSpec } from "./repair-spec.js";
 import { measureGunGeometry } from "./gun-metrics.js";
@@ -63,6 +65,12 @@ export interface DeriveOptions {
 export interface DeriveTierResult {
   tier: DeriveTierResultTier;
   triangles: number;
+  /** Actual output including earlier phases, and the planned cost of pending phases. */
+  composedTriangles?: number;
+  reservedTriangles?: number;
+  errorLimit?: number;
+  /** Measured counts from the evaluated rigid assembly. IDs are data, never object keys. */
+  semanticTriangles?: Array<{ semanticId: string; triangles: number }>;
   passed: boolean;
   score: number;
   /** Active-phase gates that failed for this tier, with their runtime evidence. */
@@ -88,7 +96,7 @@ export interface TierDiagnostic {
   minFidelityGateScore: number;
 }
 
-export type DeriveTierResultTier = "componentwise-aggressive" | "componentwise-balanced" | "componentwise-conservative" | "source-preserve";
+export type DeriveTierResultTier = "componentwise-aggressive" | "componentwise-balanced" | "componentwise-conservative" | "componentwise-budget" | "componentwise-tight" | "componentwise-relaxed" | "source-preserve";
 
 export type DeriveStatus = "seed-passing" | "seed-retained-failing" | "seed-diagnostic-overbudget" | "not-supported";
 
@@ -120,6 +128,7 @@ export interface DeriveResult {
  */
 function phaseOperator(profile: ProfileId, phase: string): { operator: DerivationManifest["operator"]; semantics: (id: string, role?: string) => boolean; label: string } | null {
   const ownership = phaseOwnedSemantics(profile, phase);
+  if (profile === "generic" && phase === "primary-mass" && ownership) return { operator: "mesh-simplify", semantics: ownership, label: phase };
   if (phase === "hull" || phase === "turret") return { operator: "mesh-simplify", semantics: ownership ?? (() => false), label: phase };
   if (phase === "gun") return { operator: "axis-fit", semantics: () => false, label: "gun" };
   if (phase === "running-gear") return { operator: "radial-fit", semantics: ownership ?? (() => false), label: "running gear" };
@@ -127,19 +136,35 @@ function phaseOperator(profile: ProfileId, phase: string): { operator: Derivatio
   return null;
 }
 
-const TIERS: ReadonlyArray<{ tier: DeriveTierResultTier; ratio?: number; error?: number }> = [
+interface SeedTrial { tier: DeriveTierResultTier; ratio?: number; error?: number }
+
+const TIERS: readonly SeedTrial[] = [
   { tier: "componentwise-aggressive", ratio: 0.02, error: 0.05 },
   { tier: "componentwise-balanced", ratio: 0.05, error: 0.03 },
   { tier: "componentwise-conservative", ratio: 0.12, error: 0.01 },
   { tier: "source-preserve" },
 ];
 
-function tiersForQuality(quality: DeriveQuality | undefined, analytic: boolean): ReadonlyArray<{ tier: DeriveTierResultTier; ratio?: number; error?: number }> {
+function tiersForQuality(quality: DeriveQuality | undefined, analytic: boolean): readonly SeedTrial[] {
   // Analytic routes regenerate primitives deterministically; there is exactly one recipe.
   if (analytic) return TIERS.slice(-1);
   const requested = quality ? `componentwise-${quality}` as DeriveTierResultTier : undefined;
   const index = requested ? TIERS.findIndex((tier) => tier.tier === requested) : -1;
   return index >= 0 ? TIERS.slice(0, index + 1) : TIERS;
+}
+
+function budgetTrials(target: number, input: number): readonly SeedTrial[] {
+  const ratio = Math.min(1, Math.max(1, target) / input);
+  // First hold density constant and vary the geometric error limit. A low
+  // index target alone cannot get past an error-limited edge collapse.
+  return [
+    { tier: "componentwise-tight", ratio, error: 0.01 },
+    { tier: "componentwise-budget", ratio, error: 0.05 },
+    { tier: "componentwise-relaxed", ratio, error: 0.15 },
+    { tier: "componentwise-conservative", ratio: ratio * 0.9, error: 0.15 },
+    { tier: "componentwise-balanced", ratio: ratio * 0.65, error: 0.2 },
+    { tier: "componentwise-aggressive", ratio: ratio * 0.35, error: 0.3 },
+  ];
 }
 
 interface TriangleSoup {
@@ -153,7 +178,8 @@ interface TriangleSoup {
  * the evaluator's own snapshot pipeline, so transforms are baked identically and the seed
  * measures exactly like the oracle surfaces it came from.
  */
-function collectSemantics(snapshot: SceneSnapshot, predicate: (id: string, role?: string) => boolean): Map<string, TriangleSoup> {
+function collectSemantics(snapshot: SceneSnapshot, predicate: (id: string, role?: string) => boolean, precision: "legacy" | "float32" = "legacy"): Map<string, TriangleSoup> {
+  const coordinate = precision === "float32" ? Math.fround : (value: number) => Number(value.toFixed(6));
   const soups = new Map<string, TriangleSoup>();
   for (const component of Object.values(snapshot.components)) {
     if (!predicate(component.id, component.role) || !component.triangleIndices.length) continue;
@@ -162,9 +188,9 @@ function collectSemantics(snapshot: SceneSnapshot, predicate: (id: string, role?
     for (const localIndex of component.triangleIndices) {
       const offset = localIndex * 9;
       for (let vertex = 0; vertex < 3; vertex += 1) {
-        const x = Number(snapshot.triangleData.positions[offset + vertex * 3]!.toFixed(6));
-        const y = Number(snapshot.triangleData.positions[offset + vertex * 3 + 1]!.toFixed(6));
-        const z = Number(snapshot.triangleData.positions[offset + vertex * 3 + 2]!.toFixed(6));
+        const x = coordinate(snapshot.triangleData.positions[offset + vertex * 3]!);
+        const y = coordinate(snapshot.triangleData.positions[offset + vertex * 3 + 1]!);
+        const z = coordinate(snapshot.triangleData.positions[offset + vertex * 3 + 2]!);
         const key = `${x},${y},${z}`;
         let base = baseByPosition.get(key);
         if (base === undefined) {
@@ -202,7 +228,7 @@ function cleanAndSplit(soup: TriangleSoup, epsilon: number): CleanedMesh {
       const x = soup.positions[source * 3]!;
       const y = soup.positions[source * 3 + 1]!;
       const z = soup.positions[source * 3 + 2]!;
-      const key = `${Math.round(x / epsilon)},${Math.round(y / epsilon)},${Math.round(z / epsilon)}`;
+      const key = epsilon === 0 ? String(source) : `${Math.round(x / epsilon)},${Math.round(y / epsilon)},${Math.round(z / epsilon)}`;
       let target = weld.get(key);
       if (target === undefined) {
         target = keptPositions.length / 3;
@@ -223,7 +249,7 @@ function cleanAndSplit(soup: TriangleSoup, epsilon: number): CleanedMesh {
       (bz - az) * (cx - ax) - (bx - ax) * (cz - az),
       (bx - ax) * (cy - ay) - (by - ay) * (cx - ax),
     );
-    if (!(cross > 1e-12)) continue;
+    if (!(cross > (epsilon === 0 ? 0 : 1e-12))) continue;
     keptTriangles.push(triangleSlots);
   }
   const roots = new Int32Array(keptTriangles.length);
@@ -307,11 +333,33 @@ function pruneInsignificant(mesh: CleanedMesh): CleanedMesh {
   return { ...mesh, indices, components: kept };
 }
 
-async function simplifyMesh(positions: Float32Array, indices: Uint32Array, ratio: number | undefined, targetError: number | undefined): Promise<{ positions: Float32Array; indices: Uint32Array; error?: number }> {
+/** Pin one real vertex on each bounding plane. Rigid curves otherwise shrink as edge
+ * collapses remove their extrema. Ties use the first referenced vertex in source order. */
+function extremaLocks(positions: Float32Array, indices: Uint32Array): Uint8Array {
+  const locked = new Uint8Array(positions.length / 3);
+  for (let axis = 0; axis < 3; axis += 1) {
+    let min = indices[0]!;
+    let max = min;
+    for (const index of indices) {
+      const value = positions[index * 3 + axis]!;
+      if (value < positions[min * 3 + axis]!) min = index;
+      if (value > positions[max * 3 + axis]!) max = index;
+    }
+    locked[min] = locked[max] = 1;
+  }
+  return locked;
+}
+
+const DEFAULT_ISLAND_FLOOR = 24;
+
+async function simplifyMesh(positions: Float32Array, indices: Uint32Array, ratio: number | undefined, targetError: number | undefined, rigidFloor?: number): Promise<{ positions: Float32Array; indices: Uint32Array; error?: number }> {
   await MeshoptSimplifier.ready;
-  if (ratio === undefined || indices.length / 3 <= 24) return compactGeometry(positions, indices);
+  if (ratio === undefined || indices.length / 3 <= (rigidFloor ?? DEFAULT_ISLAND_FLOOR)) return compactGeometry(positions, indices);
   const targetIndexCount = Math.max(3, Math.floor((indices.length * ratio) / 3) * 3);
-  const [simplified, error] = MeshoptSimplifier.simplify(indices, positions, 3, targetIndexCount, targetError ?? 0.01, ["LockBorder"]);
+  const [simplified, error] = rigidFloor !== undefined
+    ? MeshoptSimplifier.simplifyWithAttributes(indices, positions, 3, new Float32Array(), 0, [], extremaLocks(positions, indices), targetIndexCount, targetError ?? 0.01, ["LockBorder"])
+    : MeshoptSimplifier.simplify(indices, positions, 3, targetIndexCount, targetError ?? 0.01, ["LockBorder"]);
+  if (rigidFloor !== undefined && !simplified.length) return compactGeometry(positions, indices);
   const compacted = await compactGeometry(positions, simplified);
   return { ...compacted, error };
 }
@@ -356,6 +404,8 @@ export interface SeedNode {
   semanticId: string;
   kind: "group" | "mesh";
   parentSemanticId?: string;
+  /** World-baked rigid geometry can retain semantic ownership without a second transform. */
+  logicalOwner?: string;
   /** Local position for group nodes. */
   position?: Point3;
   /** Owner-local coordinates for mesh nodes. */
@@ -385,6 +435,8 @@ export function buildSeedGroup(name: string, nodes: SeedNode[]): THREE.Group {
     const object = new THREE.Group();
     object.name = node.semanticId;
     object.userData.semanticId = node.semanticId;
+    if (node.role) object.userData.semanticRole = node.role;
+    if (node.logicalOwner) object.userData.logicalOwner = node.logicalOwner;
     object.position.set(...(node.position ?? [0, 0, 0]));
     bySemantic.set(node.semanticId, object);
   }
@@ -409,6 +461,7 @@ export function buildSeedGroup(name: string, nodes: SeedNode[]): THREE.Group {
     if (!node.attributeToParent) {
       object.userData.semanticId = node.semanticId;
       if (node.role) object.userData.semanticRole = node.role;
+      if (node.logicalOwner) object.userData.logicalOwner = node.logicalOwner;
     }
     attach(object, node.parentSemanticId);
   }
@@ -416,7 +469,7 @@ export function buildSeedGroup(name: string, nodes: SeedNode[]): THREE.Group {
 }
 
 /** Emits the pipeline-owned generated module bytes for one derived phase seed. */
-function emitGeneratedModule(name: string, nodes: SeedNode[]): string {
+function emitGeneratedModule(name: string, nodes: SeedNode[], rigid: boolean): string {
   const lines: string[] = [];
   lines.push(`import * as THREE from "three";`);
   lines.push(``);
@@ -428,13 +481,13 @@ function emitGeneratedModule(name: string, nodes: SeedNode[]): string {
     // finishBounds() masks as an all-zero component bounds box and produces misleading
     // detached-geometry gate failures far from the actual defect.
     const vertexCount = mesh.positions.length / 3;
-    if (Array.from(mesh.indices).some((index) => index >= vertexCount)) {
+    if (mesh.indices.some((index) => index >= vertexCount)) {
       throw new Error(`derived ${mesh.semanticId} contains index outside vertex range`);
     }
   }
   meshes.forEach((mesh, index) => {
-    lines.push(`const P${index} = new Float32Array([${roundList(mesh.positions).join(",")}]);`);
-    lines.push(`const I${index} = new Uint32Array([${Array.from(mesh.indices).join(",")}]);`);
+    lines.push(`const P${index} = new Float32Array([${(rigid ? mesh.positions : roundList(mesh.positions)).join(",")}]);`);
+    lines.push(`const I${index} = new Uint32Array([${mesh.indices.join(",")}]);`);
   });
   lines.push(``);
   lines.push(`export function createSeed() {`);
@@ -446,23 +499,31 @@ function emitGeneratedModule(name: string, nodes: SeedNode[]): string {
     lines.push(`    const pivotGroup = new THREE.Group();`);
     lines.push(`    pivotGroup.name = ${JSON.stringify(node.semanticId)};`);
     lines.push(`    pivotGroup.userData.semanticId = ${JSON.stringify(node.semanticId)};`);
-    lines.push(`    pivotGroup.position.set(${(node.position ?? [0, 0, 0]).map((value) => Number(value.toFixed(6))).join(", ")});`);
+    if (node.role) lines.push(`    pivotGroup.userData.semanticRole = ${JSON.stringify(node.role)};`);
+    if (node.logicalOwner) lines.push(`    pivotGroup.userData.logicalOwner = ${JSON.stringify(node.logicalOwner)};`);
+    lines.push(`    pivotGroup.position.set(${(node.position ?? [0, 0, 0]).map((value) => rigid ? value : Number(value.toFixed(6))).join(", ")});`);
     lines.push(`    group.add(pivotGroup);`);
     lines.push(`  }`);
   }
-  const meshIndexByNode = new Map<SeedNode, number>();
-  meshes.forEach((mesh, index) => meshIndexByNode.set(mesh, index));
-  for (const node of meshes) {
-    const index = meshIndexByNode.get(node)!;
+  // Share only identical generated material recipes within one rigid seed. Never use
+  // semantic IDs as variable names or conflate distinct authored runtime materials.
+  const palette = new Map<string, string>();
+  for (const [index, node] of meshes.entries()) {
+    const materialColor = node.material?.color ? `new THREE.Color(${node.material.color.map((value) => Number(value.toFixed(5))).join(", ")})` : "0x6b7358";
+    const parameters = `color: ${materialColor}, roughness: ${node.material?.roughness ?? 0.7}, metalness: ${node.material?.metalness ?? 0}, flatShading: ${node.material?.flatShading ?? true}`;
+    const key = rigid ? parameters : String(index);
+    let material = palette.get(key);
+    if (!material) {
+      material = `material${index}`;
+      palette.set(key, material);
+      lines.push(`  const ${material} = new THREE.MeshStandardMaterial({ ${parameters} });`);
+    }
     lines.push(`  {`);
     lines.push(`    const geometry = new THREE.BufferGeometry();`);
     lines.push(`    geometry.setAttribute("position", new THREE.BufferAttribute(P${index}, 3));`);
     lines.push(`    geometry.setIndex(new THREE.BufferAttribute(I${index}, 1));`);
     lines.push(`    geometry.computeVertexNormals();`);
-    const materialColor = node.material?.color ? `new THREE.Color(${node.material.color.map((value) => Number(value.toFixed(5))).join(", ")})` : "0x6b7358";
-    lines.push(`    const material = new THREE.MeshStandardMaterial({ color: ${materialColor}, roughness: ${node.material?.roughness ?? 0.7}${node.material?.metalness !== undefined ? `, metalness: ${node.material.metalness}` : ""} });`);
-    lines.push(`    material.flatShading = ${node.material?.flatShading ?? true};`);
-    lines.push(`    const mesh = new THREE.Mesh(geometry, material);`);
+    lines.push(`    const mesh = new THREE.Mesh(geometry, ${material});`);
     lines.push(`    mesh.name = ${JSON.stringify(node.semanticId)};`);
     if (node.attributeToParent) {
       // Pivot-owned kept geometry: NO duplicate userData.semanticId; the ancestor pivot
@@ -470,6 +531,7 @@ function emitGeneratedModule(name: string, nodes: SeedNode[]): string {
     } else {
       lines.push(`    mesh.userData.semanticId = ${JSON.stringify(node.semanticId)};`);
       if (node.role) lines.push(`    mesh.userData.semanticRole = ${JSON.stringify(node.role)};`);
+      if (node.logicalOwner) lines.push(`    mesh.userData.logicalOwner = ${JSON.stringify(node.logicalOwner)};`);
     }
     if (node.parentSemanticId) {
       lines.push(`    (group.getObjectByName(${JSON.stringify(node.parentSemanticId)}) ?? group).add(mesh);`);
@@ -541,17 +603,12 @@ function buildRadialSeed(snapshot: SceneSnapshot): { nodes: SeedNode[]; inputTri
   return { nodes, inputTriangles };
 }
 
-/**
- * Dominant source material for a seed node: the oracle component's own palette, so derived
- * seeds inherit the source's colors instead of the generic fallback. The palette gate compares
- * candidate colors against the oracle's per-component colors, and the first entry is the
- * dominant surface color of the source component.
- */
-function dominantMaterial(component: SceneComponent): SeedNode["material"] {
-  const colors = component.representation.colors;
-  if (!colors.length) return undefined;
-  const hex = colors[0]!;
-  return { color: [((hex >> 16) & 0xff) / 255, ((hex >> 8) & 0xff) / 255, (hex & 0xff) / 255] };
+/** Snapshot colors are sRGB hex. The generated three-channel color expects linear RGB. */
+function sourceMaterial(component: SceneComponent): SeedNode["material"] {
+  const hex = component.representation.colors[0];
+  if (hex === undefined) return undefined;
+  const color = new THREE.Color(hex);
+  return { color: [color.r, color.g, color.b] };
 }
 
 /**
@@ -636,7 +693,7 @@ function buildTrackSeed(snapshot: SceneSnapshot): { nodes: SeedNode[]; inputTria
       indices.push(b0, j0, j1);
       indices.push(b0, j1, b1);
     }
-    const material = dominantMaterial(component);
+    const material = sourceMaterial(component);
     nodes.push({ semanticId: component.id, kind: "mesh", role: component.role ?? "track-course", positions: Float32Array.from(positions), indices: Uint32Array.from(indices), ...(material ? { material } : {}) });
   }
   return { nodes, inputTriangles };
@@ -796,7 +853,121 @@ function extractIsland(positions: Float32Array, indices: Uint32Array): { positio
   return { positions: Float32Array.from(outPositions), indices: outIndices };
 }
 
-const MIN_ISLAND_TRIANGLES = 24;
+function islandReservation(mesh: CleanedMesh, floor: number): number {
+  return mesh.components.reduce((sum, island) => sum + Math.min(floor, island.indices.length / 3), 0);
+}
+
+// Preserve the usual small-part allowance unless that reservation alone exceeds
+// the hard budget. Twelve triangles still describe a box, and the border, extrema
+// and simplifier error constraints can always retain more on a complex part.
+function constrainedIslandFloor(budget: number, islands: number): number {
+  return Math.max(1, Math.min(12, Math.floor(budget / Math.max(1, islands))));
+}
+
+/**
+ * A rigid generic seed owns the complete prepared assembly. Retain the indexed source
+ * separately from the simplifier input: even tiny islands, coincident triangles and their
+ * winding/order must survive the source tier. Never simplify an already simplified trial.
+ */
+function buildRigidSeed(
+  snapshot: SceneSnapshot,
+  phase: string,
+  overrides: ReadonlyMap<string, { ratio?: number; error?: number }>,
+  keepTargets: ReadonlySet<string>,
+  triangleMax: number,
+  subject?: GenericSubjectContract,
+): PhaseSeed {
+  if (subject?.articulation?.length) throw new Error("generic derive requires a rigid subject; authored controls need an independent workspace");
+  const components = Object.values(snapshot.components);
+  const soups = collectSemantics(snapshot, phaseOperator("generic", phase)!.semantics, "float32");
+  const semantics = getProfileContract("generic").semantics;
+  for (const id of semantics.required) {
+    if (!soups.has(id)) throw new Error(`generic derive requires prepared geometry mapped to ${id}`);
+  }
+  for (const target of [...keepTargets, ...overrides.keys()]) {
+    if (!soups.has(target)) throw new Error(`repair target ${target} has no intrinsic geometry in ${phase}`);
+  }
+  const source: SeedNode[] = components.map((component) => {
+    const metadata = {
+      semanticId: component.id,
+      ...(component.role ? { role: component.role } : {}),
+      ...(component.parentSemanticId ? { logicalOwner: component.parentSemanticId } : {}),
+    };
+    const soup = soups.get(component.id);
+    if (!soup) return { ...metadata, kind: "group", position: component.origin! };
+    const material = sourceMaterial(component);
+    return {
+      ...metadata, kind: "mesh", positions: Float32Array.from(soup.positions), indices: Uint32Array.from(soup.indices),
+      ...(material ? { material } : {}),
+    };
+  });
+  const inputGeometryHash = sha256(canonicalJson(source.filter((node) => node.kind === "mesh").map((node) => ({
+    id: node.semanticId, geometryHash: geometryBytesHash(node.positions!, node.indices!),
+  }))));
+  const cleaned = new Map<string, CleanedMesh>();
+  const anchors = new Set([...semantics.critical, ...(subject?.criticalSemantics ?? [])]);
+  return {
+    name: phase,
+    inputGeometryHash,
+    inputTriangles: snapshot.triangleCount,
+    simplify: async (ratio, error) => {
+      if (ratio === undefined && !overrides.size) return { nodes: source };
+      // Allocate smallest parts first. Reserve a floor per island; under- or overshoot
+      // from locked borders, small parts and explicit overrides goes into the remaining pool.
+      const parts = source.filter((node) => node.kind === "mesh").map((node) => {
+        const id = node.semanticId;
+        if (!cleaned.has(id)) cleaned.set(id, cleanAndSplit(soups.get(id)!, 0));
+        const mesh = cleaned.get(id)!;
+        const count = mesh.indices.length / 3;
+        const floor = islandReservation(mesh, DEFAULT_ISLAND_FLOOR);
+        const anchor = anchors.has(id) || snapshot.components[id]!.critical || node.role === "identity-feature";
+        const weight = Math.sqrt(count) * (anchor ? 2 : 1);
+        return { node, mesh, count, floor, weight, override: overrides.get(id) };
+      }).sort((a, b) => Number(b.override?.ratio !== undefined) - Number(a.override?.ratio !== undefined)
+        || Number(Boolean(b.override)) - Number(Boolean(a.override)) || a.count - b.count);
+      let remaining = Math.round(snapshot.triangleCount * (ratio ?? 1));
+      let available = triangleMax;
+      let minimum = DEFAULT_ISLAND_FLOOR;
+      let reserved = parts.reduce((sum, part) => sum + part.floor, 0);
+      let weights = parts.reduce((sum, part) => sum + part.weight, 0);
+      let maxError = 0;
+      const simplified = new Map<string, SeedNode>();
+      for (const [slot, allocation] of parts.entries()) {
+        const { node, mesh, count, weight, override } = allocation;
+        // Pay fixed ratios first, then use the measured remainder of the hard
+        // ceiling. A cheaper trial alone should not remove the usual protection.
+        if (override?.ratio === undefined && reserved > available && minimum === DEFAULT_ISLAND_FLOOR) {
+          const pending = parts.slice(slot);
+          minimum = constrainedIslandFloor(available, pending.reduce((sum, part) => sum + part.mesh.components.length, 0));
+          reserved = 0;
+          for (const next of pending) {
+            next.floor = islandReservation(next.mesh, minimum);
+            reserved += next.floor;
+          }
+        }
+        const target = allocation.floor + Math.floor(Math.max(0, remaining - reserved) * weight / Math.max(weights, 1e-9));
+        const share = override?.ratio ?? (ratio === undefined || target >= count ? 1 : target / count);
+        let part = node;
+        if (share < 1 && count > 0) {
+          const requested = Math.round(share * count);
+          const floor = override?.ratio !== undefined && requested < allocation.floor
+            ? constrainedIslandFloor(requested, mesh.components.length) : minimum;
+          const result = await simplifyComponentwise(mesh, share, override?.error ?? error, true, floor);
+          if (!result.indices.length) throw new Error(`simplification removed ${node.semanticId}; raise its budget or preserve it`);
+          part = { ...node, positions: result.positions, indices: result.indices };
+          maxError = Math.max(maxError, result.error ?? 0);
+        }
+        simplified.set(node.semanticId, part);
+        const used = part.indices!.length / 3;
+        remaining -= used;
+        available -= used;
+        reserved -= allocation.floor;
+        weights -= weight;
+      }
+      return { nodes: source.map((node) => simplified.get(node.semanticId) ?? node), error: maxError };
+    },
+  };
+}
 
 /**
  * Multipart source-preserving simplification (Â§12): each significant connected component is
@@ -805,8 +976,10 @@ const MIN_ISLAND_TRIANGLES = 24;
  * can never erase smaller silhouette-defining islands. Borders stay locked; the source
  * tier keeps everything untouched.
  */
-async function simplifyComponentwise(mesh: CleanedMesh, ratio: number | undefined, error: number | undefined, keepAllIslands = false): Promise<{ positions: Float32Array; indices: Uint32Array; error?: number }> {
-  if (ratio === undefined || mesh.components.length <= 1) return simplifyMesh(mesh.positions, mesh.indices, ratio, error);
+async function simplifyComponentwise(mesh: CleanedMesh, ratio: number | undefined, error: number | undefined, keepAllIslands = false, rigidFloor?: number): Promise<{ positions: Float32Array; indices: Uint32Array; error?: number }> {
+  if (ratio === undefined || mesh.components.length <= 1) return simplifyMesh(mesh.positions, mesh.indices, ratio, error, rigidFloor);
+  const rigid = rigidFloor !== undefined;
+  const minimum = rigidFloor ?? DEFAULT_ISLAND_FLOOR;
   const totalArea = mesh.components.reduce((sum, component) => sum + component.area, 0) || 1e-9;
   const maxDiagonal = Math.max(...mesh.components.map((component) => Math.hypot(component.bounds.size[0], component.bounds.size[1], component.bounds.size[2])), 1e-9);
   // Significance mirrors the seed-pruning thresholds; insignificant islands were already
@@ -819,20 +992,38 @@ async function simplifyComponentwise(mesh: CleanedMesh, ratio: number | undefine
       const diagonal = Math.hypot(component.bounds.size[0], component.bounds.size[1], component.bounds.size[2]);
       return component.area >= totalArea * 0.005 || diagonal >= maxDiagonal * 0.05;
     });
-  const weights = significant.map((component) => Math.sqrt(Math.max(component.area, 1e-9)));
-  const weightSum = weights.reduce((sum, weight) => sum + weight, 0) || 1e-9;
+  const islands = significant.map((component) => {
+    const count = component.indices.length / 3;
+    const floor = Math.min(count, minimum);
+    const weight = Math.sqrt(Math.max(component.area, 1e-9));
+    return { component, floor, weight, capacityPerWeight: (count - floor) / weight };
+  });
+  // Rigid allocations already include every island floor. Pay those floors once, then
+  // distribute the residual by area. Spend capped shares first and carry actual output
+  // forward so tiny islands leave unused capacity for the dense ones.
+  if (rigid) islands.sort((a, b) => a.capacityPerWeight - b.capacityPerWeight);
+  let weightSum = islands.reduce((sum, island) => sum + island.weight, 0);
+  let remaining = Math.round(mesh.indices.length / 3 * ratio);
+  let reserved = islands.reduce((sum, island) => sum + island.floor, 0);
   const totalTargetIndices = mesh.indices.length * ratio;
   const outPositions: number[] = [];
   const outIndices: number[] = [];
   let simplifierError: number | undefined;
-  for (const [slot, component] of significant.entries()) {
+  for (const [slot, { component, weight, floor }] of islands.entries()) {
     const island = extractIsland(mesh.positions, component.indices);
-    const share = weights[slot]! / weightSum;
-    const proportional = Math.floor((totalTargetIndices * share) / 3) * 3;
-    const islandRatio = island.indices.length > MIN_ISLAND_TRIANGLES
-      ? Math.min(1, Math.max(proportional, MIN_ISLAND_TRIANGLES * 3) / island.indices.length)
+    const share = rigid && slot === islands.length - 1 ? 1 : weight / Math.max(weightSum, 1e-9);
+    const proportional = rigid
+      ? (floor + Math.floor(Math.max(0, remaining - reserved) * share)) * 3
+      : Math.floor((totalTargetIndices * share) / 3) * 3;
+    const islandRatio = island.indices.length > minimum * 3
+      ? Math.min(1, Math.max(proportional, minimum * 3) / island.indices.length)
       : undefined; // small-but-significant islands keep their full shape
-    const simplified = await simplifyMesh(island.positions, island.indices, islandRatio ?? undefined, error);
+    const simplified = await simplifyMesh(island.positions, island.indices, islandRatio, error, rigidFloor);
+    if (rigid) {
+      remaining -= simplified.indices.length / 3;
+      reserved -= floor;
+      weightSum -= weight;
+    }
     if (simplified.error !== undefined) simplifierError = Math.max(simplifierError ?? 0, simplified.error);
     const baseVertex = outPositions.length / 3;
     for (let index = 0; index < simplified.positions.length; index += 1) outPositions.push(simplified.positions[index]!);
@@ -841,7 +1032,66 @@ async function simplifyComponentwise(mesh: CleanedMesh, ratio: number | undefine
   return { positions: Float32Array.from(outPositions), indices: Uint32Array.from(outIndices), ...(simplifierError !== undefined ? { error: simplifierError } : {}) };
 }
 
-async function buildMeshSimplifySeed(snapshot: SceneSnapshot, profile: ProfileId, phase: string, simplifyOverrides: ReadonlyMap<string, { ratio?: number; error?: number }> = new Map(), keepTargets: ReadonlySet<string> = new Set()): Promise<PhaseSeed> {
+function triangleCount(nodes: readonly SeedNode[]): number {
+  return nodes.reduce((sum, node) => sum + (node.indices?.length ?? 0) / 3, 0);
+}
+
+interface PhaseBudget {
+  locked: number;
+  reserved: number;
+  target: number;
+}
+
+/** Plan against the verified staged composition, never an unbound or superseded sidecar.
+ * Fixed-cost operators already know their output topology. The two flexible mesh phases
+ * split the remainder by square root of source density, capped at their actual inputs. */
+async function stagedBudget(
+  workspace: ResumedWorkspace, phase: string, snapshot: SceneSnapshot, input: number,
+  trusted: Awaited<ReturnType<typeof loadTrustedGeneratedModules>>,
+): Promise<PhaseBudget> {
+  const profile = workspace.project.profile;
+  const phases = getProfileContract(profile).phases.filter(item => item.derivable);
+  let locked = 0;
+  let fixed = 0;
+  let flexible = 0;
+  const current = phases.findIndex(item => item.id === phase);
+  for (const { id } of phases.slice(0, current)) {
+    const manifest = trusted.get(resolve(workspace.root, GENERATED_DIRECTORY, `${id}.mjs`))?.manifest;
+    if (!workspace.state.locks[id] || !manifest) throw new Error(`cannot budget ${phase} without verified locked ${id} geometry; reopen ${id} and derive it again`);
+    locked += manifest.outputTriangles;
+  }
+  for (const { id } of phases.slice(current + 1)) {
+    const route = phaseOperator(profile, id)!;
+    if (route.operator === "mesh-simplify") {
+      flexible += Object.values(snapshot.components).reduce((sum, part) =>
+        sum + (route.semantics(part.id, part.role) ? part.triangleIndices.length : 0), 0);
+      continue;
+    }
+    if (route.operator === "axis-fit" && !snapshot.components.gun?.triangleIndices.length) continue;
+    const repair = await phaseRepair(workspace.root, id);
+    const keep = new Set(repair?.spec.operations.filter(op => op.op === "component-keep").map(op => op.target));
+    const { nodes } = route.operator === "radial-fit" ? buildRadialSeed(snapshot)
+      : route.operator === "course-regenerate" ? buildTrackSeed(snapshot) : buildGunSeed(snapshot, keep);
+    fixed += triangleCount(repair ? applyRepairSpec(nodes, repair.spec) : nodes);
+  }
+  const available = Math.max(0, workspace.styleContract.complexity.triangleMax - locked - fixed);
+  if (!flexible) return { locked, reserved: fixed, target: available };
+  const share = Math.sqrt(input) / (Math.sqrt(input) + Math.sqrt(flexible));
+  const target = Math.min(input, Math.max(available - flexible, Math.floor(available * share)));
+  return { locked, reserved: fixed + Math.min(flexible, available - target), target };
+}
+
+async function phaseRepair(root: string, phase: string): Promise<{ spec: DerivedRepairSpec; hash: string } | undefined> {
+  try {
+    const bytes = await readFile(resolve(root, REPAIRS_DIRECTORY, `${phase}.json`));
+    return { spec: validateRepairSpec(JSON.parse(bytes.toString("utf8")), phase), hash: sha256(bytes) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return undefined;
+  }
+}
+
+async function buildMeshSimplifySeed(snapshot: SceneSnapshot, profile: ProfileId, phase: string, simplifyOverrides: ReadonlyMap<string, { ratio?: number; error?: number }> = new Map(), keepTargets: ReadonlySet<string> = new Set(), budgeted = false): Promise<PhaseSeed> {
   const route = phaseOperator(profile, phase)!;
   const soups = collectSemantics(snapshot, route.semantics);
   if (!soups.size) throw new Error(`prepared oracle carries no ${route.label} geometry to derive from`);
@@ -884,15 +1134,28 @@ async function buildMeshSimplifySeed(snapshot: SceneSnapshot, profile: ProfileId
       let simplifierError: number | undefined;
       const orderedIds = [...cleanedPerSemantic.keys()].sort((a, b) => a.localeCompare(b));
       if (pivotOrigin) nodes.push({ semanticId: "turret-pivot", kind: "group", position: pivotOrigin });
-      for (const id of orderedIds) {
+      // Pay explicit ratios and small details before the dense mesh. Carry
+      // their actual cost forward, then restore canonical module ordering.
+      const processingOrder = budgeted ? [...orderedIds].sort((a, b) =>
+        Number(simplifyOverrides.get(b)?.ratio !== undefined) - Number(simplifyOverrides.get(a)?.ratio !== undefined)
+        || cleanedPerSemantic.get(a)!.indices.length - cleanedPerSemantic.get(b)!.indices.length) : orderedIds;
+      let remaining = Math.round(inputTriangles * (ratio ?? 1));
+      let density = processingOrder.reduce((sum, id) => sum + cleanedPerSemantic.get(id)!.indices.length / 3, 0);
+      const results = new Map<string, SeedNode>();
+      for (const id of processingOrder) {
         const cleaned = cleanedPerSemantic.get(id)!;
         const override = simplifyOverrides.get(id);
-        const result = await simplifyComponentwise(cleaned, override?.ratio ?? ratio, override?.error ?? error, keepTargets.has(id));
+        const count = cleaned.indices.length / 3;
+        const share = budgeted && ratio !== undefined ? Math.min(1, Math.max(1, remaining) / Math.max(1, density)) : ratio;
+        const result = await simplifyComponentwise(cleaned, override?.ratio ?? share, override?.error ?? error, keepTargets.has(id));
+        remaining -= result.indices.length / 3;
+        density -= count;
         if (result.error !== undefined) simplifierError = Math.max(simplifierError ?? 0, result.error);
         const parentSemanticId = pivotOrigin && id !== "turret-pivot" ? "turret-pivot" : undefined;
         const positions = parentSemanticId ? localPositions(result.positions, pivotOrigin!) : result.positions;
-        nodes.push({ semanticId: id, kind: "mesh", ...(parentSemanticId ? { parentSemanticId } : {}), positions, indices: result.indices });
+        results.set(id, { semanticId: id, kind: "mesh", ...(parentSemanticId ? { parentSemanticId } : {}), positions, indices: result.indices });
       }
+      for (const id of orderedIds) nodes.push(results.get(id)!);
       return { nodes, ...(simplifierError !== undefined ? { error: simplifierError } : {}) };
     },
   };
@@ -910,20 +1173,20 @@ async function evaluateTrialComposition(
   authoritativeDimensions: Record<string, number> | undefined,
   auditOptions: { trustedGeneratedModules: Map<string, unknown> },
   backend: import("./candidate-sandbox.js").SandboxBackend | undefined,
+  subjectContract: GenericSubjectContract | undefined,
   executionScratchRoot?: string,
 ): Promise<{
   passed: boolean;
   score: number;
   triangles: number;
   meshes: number;
+  materials: number;
+  semanticTriangles?: Array<{ semanticId: string; triangles: number }>;
   failingGates: Array<{ code: string; score: number; message: string }>;
   diagnostic: TierDiagnostic;
 }> {
   const { executeComposedDerivedTrial, deserializeExecutionSamples } = await import("./composition-exec.js");
   const { evaluateCandidateFromSamples } = await import("./orchestration.js");
-  const subjectContract = workspace.resolved.subjectContract
-    ? JSON.parse(await readFile(workspace.resolved.subjectContract, "utf8")) as GenericSubjectContract
-    : undefined;
   const profileContract = getProfileContract(workspace.project.profile);
   const phaseOwnsArticulation = profileContract.gates.some((gate) => gate.code === "articulation.poses" && gate.phase === phase);
   const poses = phaseOwnsArticulation ? requiredPosesForProfile(workspace.project.profile, subjectContract) : [neutralPoseForProfile(workspace.project.profile, subjectContract)];
@@ -953,14 +1216,18 @@ async function evaluateTrialComposition(
       candidateSourceHash: trial.result.sourceHash,
       ...(authoritativeDimensions ? { authoritativeDimensions: authoritativeDimensions as { hullLength: number; overallLength: number; width: number; height: number } } : {}),
       ...(subjectContract ? { subjectContract } : {}),
-      phase,
+      // A rigid generic seed already contains the whole model. A good global silhouette
+      // cannot excuse a missing attachment, a distorted anchor or an unseated repeat.
+      ...(workspace.project.profile === "generic" ? {} : { phase }),
     });
     void evaluation.candidateHash;
     const phaseReport = evaluation.phaseGates[phase];
     // Early complexity admissibility over the COMPOSED totals: geometrically acceptable is
     // not yet lockable when the workspace hard style ceiling is already exceeded.
     const composedSnapshot = snapshotScene(samples.neutralRoot);
-    const phaseRows = phaseReport?.rows ?? evaluation.contractGates.rows;
+    const phaseRows = workspace.project.profile === "generic"
+      ? evaluation.contractGates.rows
+      : phaseReport?.rows ?? evaluation.contractGates.rows;
     const fidelityScores = phaseRows.map((row) => row.score).filter((value) => value > 0);
     const diagnostic: TierDiagnostic = {
       passedGateCount: phaseRows.filter((row) => row.passed).length,
@@ -968,14 +1235,25 @@ async function evaluateTrialComposition(
       meanGateScore: phaseRows.length ? phaseRows.reduce((sum, row) => sum + row.score, 0) / phaseRows.length : 0,
       minFidelityGateScore: fidelityScores.length ? Math.min(...fidelityScores) : phaseRows.length,
     };
+    // The critical-feature contract is binary, but the measured local IoU distinguishes
+    // otherwise passing tiers even when the whole-object silhouettes are identical.
+    const anchorScores = evaluation.deterministic.rows
+      .filter((row) => row.physicalUnit === "mask-iou" && typeof row.candidateValue === "number")
+      .map((row) => Number(row.candidateValue) * 100);
     return {
       passed: evaluation.passed && Boolean(phaseReport?.passed),
-      score: phaseReport?.score ?? evaluation.contractGates.score,
+      score: Math.min(phaseReport?.score ?? evaluation.contractGates.score, ...anchorScores),
       triangles: composedSnapshot.triangleCount,
       meshes: composedSnapshot.meshCount,
+      materials: composedSnapshot.materialCount,
+      ...(workspace.project.profile === "generic" ? {
+        semanticTriangles: Object.values(composedSnapshot.components).filter((component) => component.triangleIndices.length)
+          .map((component) => ({ semanticId: component.id, triangles: component.triangleIndices.length })),
+      } : {}),
       diagnostic,
       failingGates: [
         ...evaluation.deterministic.rows.filter((row) => !row.passed).map((row) => ({ code: row.code, score: row.score, message: row.message })),
+        ...evaluation.style.rows.filter((row) => !row.passed).map((row) => ({ code: row.code, score: row.score, message: row.message })),
         ...Object.values(evaluation.phaseGates).flatMap((report) => report.rows.filter((row) => !row.passed).map((row) => ({ code: row.code, score: row.score, message: row.message }))),
       ],
     };
@@ -1080,7 +1358,7 @@ export async function reconcileDerivedWorkspaceFromBindings(workspace: ResumedWo
 }
 
 /** Trusted-audit options bound to preparation + state bindings + canonical paths. */
-export async function trustedGeneratedAuditOptions(workspace: ResumedWorkspace, identity?: string): Promise<{ trustedGeneratedModules: Map<string, unknown> }> {
+export async function trustedGeneratedAuditOptions(workspace: ResumedWorkspace, identity?: string, purpose: "inspect" | "gate" = "inspect"): Promise<{ trustedGeneratedModules: Map<string, TrustedGeneratedModule> }> {
   const preparationIdentity = identity ?? (await verifyWorkspaceOraclePreparation(workspace)).binding.identity;
   const state = await loadTaskState(workspace.layout.internal.state);
   const contract = getProfileContract(workspace.project.profile);
@@ -1092,6 +1370,23 @@ export async function trustedGeneratedAuditOptions(workspace: ResumedWorkspace, 
     bindings: state.derivedBindings ?? {},
     allowedPhases,
   });
+  // The primary rigid seed is the entire model. Its normal phase gate measures only the
+  // envelope, so diagnostic geometry must remain inspectable without issuing lock evidence.
+  const primary = `${GENERATED_DIRECTORY}/primary-mass.mjs`;
+  if (purpose === "gate" && state.profile === "generic" && state.authorshipMode === "derived" && state.derivedBindings[primary]) {
+    const manifest = trusted.get(resolve(workspace.root, primary))?.manifest;
+    if (manifest?.recipe?.status !== "seed-passing") {
+      throw new Error("generic primary-mass seed is diagnostic or unverified; repair and derive a passing whole assembly before gating");
+    }
+  }
+  if (purpose === "gate" && state.profile === "tank" && state.authorshipMode === "derived" && workspace.project.triangleBudget !== undefined) {
+    for (const phase of orderedDerivedPhasesFromBindings(state.profile, state.derivedBindings)) {
+      const manifest = trusted.get(resolve(workspace.root, GENERATED_DIRECTORY, `${phase}.mjs`))?.manifest;
+      if (manifest?.recipe?.status !== "seed-passing") {
+        throw new Error(`${phase} seed is diagnostic or unverified; review the triangle allocation and derive a passing seed before gating`);
+      }
+    }
+  }
   return { trustedGeneratedModules: trusted };
 }
 
@@ -1099,15 +1394,24 @@ export async function trustedGeneratedAuditOptions(workspace: ResumedWorkspace, 
  * Pure tier-selection policy: geometrically acceptable is distinct from LOCKABLE. A tier that
  * cleared active gates but violates the hard style ceiling is diagnostic repair input only.
  *
- * Passing tiers: first/simplest eligible passing tier wins (unchanged). Failing tiers: rank by
+ * Passing tiers: earliest eligible by default. When optimizing a whole-model budget, rank
+ * passing tiers by measured geometry, then simplifier error and retained detail. Failing tiers: rank by
  * diagnostic usefulness — most required gates passed, then best mean required-gate score, then
  * best worst-fidelity score, then lower complexity — so a shared binary zero row (e.g. one
  * connectivity gate) cannot make every failing tier indistinguishable and retain an
  * uninformative aggressive tier over a high-fidelity source-preserve tier.
  */
-export function resolveSeedOutcome(tierResults: ReadonlyArray<DeriveTierResult>): { status: DeriveStatus; reasonCode?: DeriveReasonCode; chosen?: DeriveTierResult } {
-  const eligiblePassing = tierResults.find((tier) => tier.passed && tier.withinComplexityBudget !== false);
-  const overBudgetPassing = tierResults.filter((tier) => tier.passed && tier.withinComplexityBudget === false);
+export function resolveSeedOutcome(tierResults: ReadonlyArray<DeriveTierResult>, preference: "first" | "fidelity" = "first"): { status: DeriveStatus; reasonCode?: DeriveReasonCode; chosen?: DeriveTierResult } {
+  const eligible = tierResults.filter((tier) => tier.passed && tier.withinComplexityBudget !== false);
+  if (preference === "fidelity") {
+    // Rank to hundredths of a point so tiny sampling differences don't favor
+    // much sparser, higher-error meshes. Gate decisions remain unrounded.
+    eligible.sort((a, b) => Math.round(b.score * 100) - Math.round(a.score * 100)
+      || (a.simplifierError ?? 0) - (b.simplifierError ?? 0) || b.triangles - a.triangles);
+  }
+  const eligiblePassing = eligible[0];
+  const overBudgetPassing = tierResults.filter((tier) => tier.withinComplexityBudget === false
+    && (tier.passed || (tier.failingGates?.length && tier.failingGates.every((gate) => gate.code.startsWith("style.complexity")))));
   if (eligiblePassing) return { status: "seed-passing", chosen: eligiblePassing };
   if (overBudgetPassing.length) {
     return { status: "seed-diagnostic-overbudget", reasonCode: "derive.over-budget-fallback", chosen: overBudgetPassing.reduce((best, tier) => (tier.score > best.score ? tier : best)) };
@@ -1133,11 +1437,11 @@ export function compareFailingTiers(a: DeriveTierResult, b: DeriveTierResult): n
 }
 
 /**
- * Creates the best cheap source-derived seed for the active builder phase and evaluates it
+ * Creates a source-derived seed for the active builder phase and evaluates it
  * IN CONTEXT: locked prerequisite geometry stays in place, previous active-phase geometry is
- * temporarily replaced, future-phase geometry is rejected. The simplest tier that clears the
- * active deterministic gates WITHIN the style complexity ceiling wins; an over-budget pass is
- * retained only as diagnostic repair input and never reported as a lockable seed.
+ * temporarily replaced, future-phase geometry is rejected. Budgeted stages reserve room
+ * for later phases. Without an explicit budget, staged seeds keep the first passing tier.
+ * An over-budget pass is diagnostic repair input only.
  */
 export async function derivePhaseSeed(workspaceInput: string, options: DeriveOptions = {}): Promise<DeriveResult> {
   const { resumeWorkspace } = await import("./workspace.js");
@@ -1149,13 +1453,27 @@ export async function derivePhaseSeed(workspaceInput: string, options: DeriveOpt
   const phase = state.activePhase;
   const route = phaseOperator(workspace.project.profile, phase);
   if (!route) {
-    return { status: "not-supported", phase, operator: "none", tiers: [], note: `derive supports hull, turret, gun, running-gear, and tracks; active phase is ${phase}` };
+    return { status: "not-supported", phase, operator: "none", tiers: [], note: `no derivation route for ${phase}; generic rigid geometry is derived once at primary-mass` };
   }
+  const rigid = workspace.project.profile === "generic";
+  const sourceOnly = workspace.project.fidelity === "source";
+  if (sourceOnly && (!rigid || options.quality)) throw new Error("source fidelity requires generic rigid derivation without a simplification quality");
+  const subjectContract = workspace.subjectContract;
   const preparation = await verifyWorkspaceOraclePreparation(workspace);
   const oracle = await loadPreparedOracle(preparation.manifest, workspace.root);
   // Source assembly coverage must be complete BEFORE derivation (Â§11): unresolved
   // significant geometry blocks the derive instead of silently disappearing.
   if (workspace.project.profile === "tank") assertAssemblyCoverage(oracle, "tank");
+  if (rigid) {
+    // Check the graph before snapshot attribution can conflate an unmapped display name
+    // with a mapped semantic. A mapped ancestor owns all its unmarked mesh descendants.
+    oracle.traverse((object) => {
+      if (!(object as THREE.Mesh).isMesh || !object.visible || isNonSubject(object)) return;
+      let owner: THREE.Object3D | null = object;
+      while (owner && !owner.userData.semanticId) owner = owner.parent;
+      if (!owner) throw new Error(`map every rigid subject mesh before derivation: ${object.name} has no semantic owner`);
+    });
+  }
   const snapshot = snapshotScene(oracle);
   const authoritativeDimensions = preparation.manifest.authoritativeDimensions ?? undefined;
 
@@ -1170,19 +1488,14 @@ export async function derivePhaseSeed(workspaceInput: string, options: DeriveOpt
   }
   // The active phase's declarative repair spec (agent-owned DATA) is validated mechanically
   // and compiled into generated module bytes by trusted derive (closure plan §6.C1/C3).
-  let phaseRepairSpec: DerivedRepairSpec | undefined;
-  let repairSpecRawHash: string | undefined;
-  try {
-    const specBytes = await readFile(resolve(workspace.root, REPAIRS_DIRECTORY, `${phase}.json`), "utf8");
-    repairSpecRawHash = sha256(Buffer.from(specBytes, "utf8"));
-    phaseRepairSpec = validateRepairSpec(JSON.parse(specBytes), phase);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+  const repair = await phaseRepair(workspace.root, phase);
+  const phaseRepairSpec = repair?.spec;
+  const repairSpecRawHash = repair?.hash;
   const simplifyOverrides = new Map<string, { ratio?: number; error?: number }>();
   const keepTargets = new Set<string>();
   if (phaseRepairSpec) {
     for (const operation of phaseRepairSpec.operations) {
+      if (sourceOnly && operation.op !== "material") throw new Error("source fidelity permits only material repairs; geometry must match the prepared oracle");
       if (operation.op === "simplify-override") simplifyOverrides.set(operation.target, { ...(operation.ratio !== undefined ? { ratio: operation.ratio } : {}), ...(operation.error !== undefined ? { error: operation.error } : {}) });
       if (operation.op === "component-keep") keepTargets.add(operation.target);
     }
@@ -1194,7 +1507,7 @@ export async function derivePhaseSeed(workspaceInput: string, options: DeriveOpt
       throw new Error(`component-keep target "${target}" cannot affect the ${route.operator} ${route.label} seed: the route regenerates primitives and has no prunable source islands`);
     }
   }
-  const trialAuditOptions = async (): Promise<{ trustedGeneratedModules: Map<string, unknown> }> => ({
+  const trialAuditOptions = async () => ({
     trustedGeneratedModules: await loadTrustedGeneratedModules({
       directory: derivedDirectory(workspace.layout.internal.root),
       workspaceRoot: workspace.root,
@@ -1206,8 +1519,11 @@ export async function derivePhaseSeed(workspaceInput: string, options: DeriveOpt
 
   let seed: PhaseSeed;
   const analytic = route.operator !== "mesh-simplify";
-  if (route.operator === "mesh-simplify") {
-    seed = await buildMeshSimplifySeed(snapshot, workspace.project.profile, phase, simplifyOverrides, keepTargets);
+  const budgetedStage = !rigid && workspace.project.triangleBudget !== undefined;
+  if (rigid) {
+    seed = buildRigidSeed(snapshot, phase, simplifyOverrides, keepTargets, workspace.styleContract.complexity.triangleMax, subjectContract);
+  } else if (route.operator === "mesh-simplify") {
+    seed = await buildMeshSimplifySeed(snapshot, workspace.project.profile, phase, simplifyOverrides, keepTargets, budgetedStage);
   } else if (route.operator === "radial-fit") {
     const built = buildRadialSeed(snapshot);
     if (!built.nodes.length) throw new Error("prepared oracle carries no running-gear instances to derive from");
@@ -1238,20 +1554,49 @@ export async function derivePhaseSeed(workspaceInput: string, options: DeriveOpt
 
   const triangleMax = workspace.styleContract.complexity.triangleMax;
   const meshMax = workspace.styleContract.complexity.meshMax;
+  const plan = budgetedStage
+    ? await stagedBudget(workspace, phase, snapshot, seed.inputTriangles, (await trialAuditOptions()).trustedGeneratedModules)
+    : undefined;
+  const optimize = rigid || budgetedStage;
 
+  let ladder = tiersForQuality(options.quality, analytic);
+  if (optimize && !analytic) {
+    // With no room left, still produce a usable phase preview. The composition
+    // and its reserve remain subject to the same hard ceiling on every trial.
+    const wholeTarget = workspace.project.triangleBudget === undefined ? workspace.styleContract.complexity.triangleTarget : triangleMax;
+    const target = plan ? (plan.target || triangleMax) : wholeTarget;
+    if (options.quality) {
+      // An explicit quality remains a ceiling on the requested ratio and error.
+      if (workspace.project.triangleBudget !== undefined) {
+        ladder = ladder.map(trial => ({ ...trial, ratio: Math.min(trial.ratio!, Math.max(1, target) / seed.inputTriangles) }));
+      }
+    } else if (sourceOnly || seed.inputTriangles <= target) {
+      ladder = [{ tier: "source-preserve" }];
+      if (!sourceOnly && workspace.project.triangleBudget !== undefined
+        && phaseRepairSpec?.operations.some(op => op.op === "primitive-replace" || op.op === "mesh-replace")) {
+        // A repaired replacement can exceed the plan even when the original fit.
+        ladder = [...ladder, ...budgetTrials(target, seed.inputTriangles)];
+      }
+    } else {
+      ladder = budgetTrials(target, seed.inputTriangles);
+    }
+  }
   const tierResults: DeriveTierResult[] = [];
   const evaluatedNodes = new Map<DeriveTierResultTier, SeedNode[]>();
-  for (const tier of tiersForQuality(options.quality, analytic)) {
+  const evaluatedModules = new Set<string>();
+  for (const tier of ladder) {
     const simplified = await seed.simplify(tier.ratio, tier.error);
     // Declarative repairs are compiled in by trusted code BEFORE any evaluation or byte
     // emission, so repair effects participate in trial gates and module hashes alike.
     const built = { ...simplified, nodes: phaseRepairSpec ? applyRepairSpec(simplified.nodes, phaseRepairSpec) : simplified.nodes };
-    const outputTriangles = built.nodes.reduce((sum, node) => sum + (node.indices?.length ?? 0) / 3, 0);
+    const outputTriangles = triangleCount(built.nodes);
     if (!outputTriangles) continue;
     // Materialize THIS tier as the pipeline-owned composition (seed module + registry), then
     // execute the staged composition through the trusted sandbox exactly like a candidate.
-    const moduleSource = emitGeneratedModule(seed.name, built.nodes);
+    const moduleSource = emitGeneratedModule(seed.name, built.nodes, rigid);
     const generatedModuleHash = sha256(Buffer.from(moduleSource, "utf8"));
+    if (optimize && evaluatedModules.has(generatedModuleHash)) continue;
+    evaluatedModules.add(generatedModuleHash);
     await mkdir(resolve(workspace.root, GENERATED_DIRECTORY), { recursive: true });
     await writeFile(resolve(workspace.root, GENERATED_DIRECTORY, `${seed.name}.mjs`), moduleSource);
     localBindings[`${GENERATED_DIRECTORY}/${seed.name}.mjs`] = {
@@ -1289,17 +1634,21 @@ export async function derivePhaseSeed(workspaceInput: string, options: DeriveOpt
     await wireGeneratedComposition(workspace, orderedDerivedPhasesFromBindings(workspace.project.profile, localBindings));
     let verdict: Awaited<ReturnType<typeof evaluateTrialComposition>>;
     try {
-      verdict = await evaluateTrialComposition(workspace, phase, oracle, authoritativeDimensions, await trialAuditOptions(), options.backend, options.executionScratchRoot);
-    } catch (error) {
+      verdict = await evaluateTrialComposition(workspace, phase, oracle, authoritativeDimensions, await trialAuditOptions(), options.backend, subjectContract, options.executionScratchRoot);
+    } catch {
       // A trial that cannot even execute (e.g. audit failure) is a failing tier, not a crash:
       // the derive ladder must remain bounded and informative.
-      verdict = { passed: false, score: 0, triangles: Math.round(outputTriangles), meshes: built.nodes.filter((node) => node.kind === "mesh").length, failingGates: [{ code: "derive.trial-execution", score: 0, message: error instanceof Error ? error.message : String(error) }], diagnostic: { passedGateCount: 0, gateCount: 0, meanGateScore: 0, minFidelityGateScore: 0 } };
+      verdict = { passed: false, score: 0, triangles: outputTriangles + (plan?.locked ?? 0), meshes: built.nodes.filter((node) => node.kind === "mesh").length, materials: 0, failingGates: [{ code: "derive.trial-execution", score: 0, message: "Trial composition could not be evaluated. Inspect the generated lineage and repair inputs." }], diagnostic: { passedGateCount: 0, gateCount: 0, meanGateScore: 0, minFidelityGateScore: 0 } };
     }
     evaluatedNodes.set(tier.tier, built.nodes);
-    const withinBudget = verdict.triangles <= triangleMax && verdict.meshes <= meshMax;
+    const withinBudget = verdict.triangles + (plan?.reserved ?? 0) <= triangleMax && verdict.meshes <= meshMax
+      && (!optimize || verdict.materials <= workspace.styleContract.complexity.materialMax);
     tierResults.push({
       tier: tier.tier,
       triangles: Math.round(outputTriangles),
+      ...(plan ? { composedTriangles: verdict.triangles, reservedTriangles: plan.reserved } : {}),
+      ...(optimize && tier.error !== undefined ? { errorLimit: tier.error } : {}),
+      ...(verdict.semanticTriangles ? { semanticTriangles: verdict.semanticTriangles } : {}),
       passed: verdict.passed,
       score: verdict.score,
       failingGates: verdict.failingGates,
@@ -1307,15 +1656,15 @@ export async function derivePhaseSeed(workspaceInput: string, options: DeriveOpt
       withinComplexityBudget: withinBudget,
       ...(built.error !== undefined ? { simplifierError: built.error } : {}),
     });
-    if (verdict.passed && withinBudget) break;
+    if ((!optimize || tier.tier === "source-preserve") && verdict.passed && withinBudget) break;
   }
 
-  const { status, reasonCode, chosen } = resolveSeedOutcome(tierResults);
+  const { status, reasonCode, chosen } = resolveSeedOutcome(tierResults, optimize ? "fidelity" : "first");
   if (!chosen) throw new Error("no derive tier produced usable geometry for the active phase");
   const builtNodes = evaluatedNodes.get(chosen.tier)!;
 
   const outputHash = sha256(canonicalJson(builtNodes.filter((node) => node.kind === "mesh").map((node) => ({ id: node.semanticId, geometryHash: geometryBytesHash(node.positions!, node.indices!) }))));
-  const moduleSource = emitGeneratedModule(seed.name, builtNodes);
+  const moduleSource = emitGeneratedModule(seed.name, builtNodes, rigid);
   const manifest: DerivationManifest = {
     schemaVersion: 1,
     kind: "mesh2threejs-derived-seed",
@@ -1325,8 +1674,12 @@ export async function derivePhaseSeed(workspaceInput: string, options: DeriveOpt
     operator: route.operator,
     recipe: {
       tier: chosen.tier,
+      status,
+      ...(plan ? { phaseBudget: plan } : {}),
       ...(chosen.simplifierError !== undefined ? { simplifierError: chosen.simplifierError } : {}),
-      ...(analytic ? {} : { ladder: TIERS.filter(({ ratio }) => ratio !== undefined).map(({ tier, ratio }) => ({ tier, ratio })) }),
+      ...(analytic ? {} : { ladder: ladder.filter(({ ratio }) => ratio !== undefined) }),
+      ...(workspace.project.triangleBudget !== undefined ? { triangleBudget: workspace.project.triangleBudget } : {}),
+      ...(sourceOnly ? { fidelity: "source" } : {}),
     },
     inputGeometryHash: seed.inputGeometryHash,
     outputGeometryHash: outputHash,
@@ -1338,37 +1691,46 @@ export async function derivePhaseSeed(workspaceInput: string, options: DeriveOpt
     ...(repairSpecRawHash !== undefined ? { repairSpecHash: repairSpecRawHash, repairOperations: phaseRepairSpec?.operations.length ?? 0 } : {}),
   };
 
+  const budgetMessage = [
+    "The retained seed is diagnostic only.",
+    ...(plan ? [`The composition uses ${chosen.composedTriangles} triangles with ${plan.reserved} reserved for later phases.`] : []),
+    `The ceiling is ${triangleMax} triangles, ${meshMax} meshes and ${workspace.styleContract.complexity.materialMax} materials.`,
+    rigid ? "Review island counts and per-semantic budgets." : "Review phase allocations and reopen earlier phases if necessary to free budget.",
+  ].join(" ");
   let workorders: Workorder[] | undefined;
   if (status !== "seed-passing") {
-    try {
-      workorders = (tierResults.find((tier) => tier.tier === chosen.tier)?.failingGates ?? []).map((gate) => ({
-        component: gate.code,
-        errorKind: gate.code,
-        priority: "critical" as const,
-        correction: gate.message,
+    workorders = (chosen.failingGates ?? []).map((gate) => ({
+      component: gate.code,
+      errorKind: gate.code,
+      priority: "critical" as const,
+      correction: gate.message,
+      phase,
+    }));
+    if (status === "seed-diagnostic-overbudget" || (plan && chosen.withinComplexityBudget === false)) {
+      workorders.unshift({
+        component: "style-complexity",
+        errorKind: "derive.over-budget-fallback",
+        priority: "critical",
+        correction: budgetMessage,
         phase,
-      }));
-      if (status === "seed-diagnostic-overbudget") {
-        workorders = [{
-          component: "style-complexity",
-          errorKind: "derive.over-budget-fallback",
-          priority: "critical",
-          correction: `derived ${chosen.tier} geometry clears the active gates but the composed candidate exceeds the style ceiling (${triangleMax} triangles / ${meshMax} meshes); simplify the representation further or lower derive quality`,
-          phase,
-        }, ...workorders];
-      }
-    } catch { /* retain without workorder detail */ }
+      });
+    }
   }
 
   const written = await writeDerivedArtifacts(workspace, manifest, moduleSource);
 
   /** Applies the derive's durable binding/state mutations to one base TaskState. */
   const applyDeriveMutations = (base: TaskState): TaskState => {
-    const next = { ...base, derivedBindings: { ...base.derivedBindings } };
+    const next = structuredClone(base);
+    // Keep earlier locks, but never reuse unlocked evidence for a different seed.
+    if (next.derivedBindings[manifest.generatedModulePath]?.manifestHash !== derivationManifestHash(manifest)) {
+      invalidateDerivedCandidate(next);
+    }
     next.derivedBindings[manifest.generatedModulePath] = {
       manifestHash: derivationManifestHash(manifest),
       generatedModuleHash: manifest.generatedModuleHash,
       oraclePreparationIdentity: manifest.oraclePreparationIdentity,
+      ...(workorders?.length ? { workorders } : {}),
     };
     for (const repair of repairEntries) {
       next.derivedBindings[repair.key] = {
@@ -1422,7 +1784,7 @@ export async function derivePhaseSeed(workspaceInput: string, options: DeriveOpt
   const note = status === "seed-passing"
     ? undefined
     : status === "seed-diagnostic-overbudget"
-      ? "the retained seed passes active gates but exceeds the style complexity ceiling; it is diagnostic repair input only and must be simplified before locking"
+      ? budgetMessage
       : "no tier cleared the active gates; the highest-scoring tier was retained with its failing workorders";
   return {
     status,

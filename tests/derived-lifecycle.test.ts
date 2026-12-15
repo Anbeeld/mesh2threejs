@@ -5,6 +5,7 @@ import * as THREE from "three";
 import { describe, expect, test } from "vitest";
 import {
   createWorkspaceResolver,
+  derivePhaseSeed,
   resumeWorkspace,
   composeCandidateForPhase,
   buildSeedGroup,
@@ -50,7 +51,7 @@ function semanticGroup(id: string, position: [number, number, number]): THREE.Gr
  * and two continuous track courses resting on the ground plane. Dense enough that
  * derivation meaningfully simplifies; structure mirrors the tank profile doctrine.
  */
-export function createLifecycleTankGlb(): { bytes: Buffer; semanticMap: Record<string, string> } {
+export function createLifecycleTankGlb(extraDensity = 0): { bytes: Buffer; semanticMap: Record<string, string> } {
   const root = new THREE.Group();
   root.name = "lifecycle-tank-source";
   root.userData.forwardAxis = "+z";
@@ -62,7 +63,7 @@ export function createLifecycleTankGlb(): { bytes: Buffer; semanticMap: Record<s
     { z: 1.6, halfWidth: 1.5, bottom: 0.5, top: 1.5 },
     { z: 2.9, halfWidth: 1.25, bottom: 0.5, top: 1.05 },
   ];
-  root.add(semanticMesh("hull", tessellateFiner(createLoftGeometry(hullStations), 4), [0, 0, 0]));
+  root.add(semanticMesh("hull", tessellateFiner(createLoftGeometry(hullStations), 4 + extraDensity), [0, 0, 0]));
   root.add(semanticMesh("hull-fender", new THREE.BoxGeometry(0.35, 0.08, 2.2).toNonIndexed(), [1.45, 0.95, 0.2]));
 
   const turretPivot = semanticGroup("turret-pivot", [0, 1.62, -0.5]);
@@ -72,7 +73,7 @@ export function createLifecycleTankGlb(): { bytes: Buffer; semanticMap: Record<s
     { z: 0.55, halfWidth: 0.95, bottom: 0, top: 0.74 },
     { z: 1.05, halfWidth: 0.55, bottom: 0, top: 0.55 },
   ];
-  turretPivot.add(semanticMesh("turret", tessellateFiner(createLoftGeometry(turretStations), 3), [0, 0, 0]));
+  turretPivot.add(semanticMesh("turret", tessellateFiner(createLoftGeometry(turretStations), 3 + extraDensity), [0, 0, 0]));
   turretPivot.add(semanticMesh("cupola", new THREE.CylinderGeometry(0.3, 0.34, 0.28, 12).toNonIndexed(), [0.32, 0.85, -0.35]));
 
   const gunPivot = semanticGroup("gun-pivot", [0, 0.42, 0.95]);
@@ -86,7 +87,9 @@ export function createLifecycleTankGlb(): { bytes: Buffer; semanticMap: Record<s
     }
     root.add(semanticMesh(`sprocket-${side === -1 ? "l" : "r"}`, new THREE.CylinderGeometry(0.4, 0.4, 0.22, 10).toNonIndexed(), [side * 1.3, 0.55, 2.75], "sprocket", [0, 0, Math.PI / 2]));
     root.add(semanticMesh(`idler-${side === -1 ? "l" : "r"}`, new THREE.CylinderGeometry(0.35, 0.35, 0.22, 10).toNonIndexed(), [side * 1.3, 0.45, -2.75], "idler", [0, 0, Math.PI / 2]));
-    root.add(semanticMesh(`track-${side === -1 ? "l" : "r"}`, createTrackCourseGeometry(6.2, 1.15, 0.24, 0.32), [side * 1.48, 0.58, 0], "track-course"));
+    const track = semanticMesh(`track-${side === -1 ? "l" : "r"}`, createTrackCourseGeometry(6.2, 1.15, 0.24, 0.32), [side * 1.48, 0.58, 0], "track-course");
+    if (side === -1) (track.material as THREE.MeshStandardMaterial).color.setHex(0x285982);
+    root.add(track);
   }
 
   // Node groups and their primitive meshes share display names; key semantics by the first
@@ -98,15 +101,16 @@ export function createLifecycleTankGlb(): { bytes: Buffer; semanticMap: Record<s
 }
 
 describe("synthetic multi-phase derived tank lifecycle", () => {
-  test("autonomous builder completion through every derivable phase to the review boundary", { timeout: 900_000 }, async () => {
+  async function registeredFixture(triangleBudget?: number, extraDensity = 0) {
     const parent = await mkdtemp(join(tmpdir(), "mesh2threejs-lifecycle-"));
     const root = join(parent, "workspace");
     const fixturePath = join(parent, "lifecycle-tank.glb");
-    const fixture = createLifecycleTankGlb();
+    const fixture = createLifecycleTankGlb(extraDensity);
     await writeFile(fixturePath, fixture.bytes);
     await mkdir(root, { recursive: true });
 
-    await initializeWorkspace(root, { id: "lifecycle-demo", goal: "derive every builder phase autonomously", profile: "tank", oracle: fixturePath });
+    await initializeWorkspace(root, { id: "lifecycle-demo", goal: "derive every builder phase autonomously", profile: "tank", oracle: fixturePath,
+      ...(triangleBudget === undefined ? {} : { triangleBudget }) });
     const run = async (args: string[]): Promise<{ code: number; out: string[]; err: string[] }> => {
       const out: string[] = [];
       const err: string[] = [];
@@ -169,6 +173,78 @@ describe("synthetic multi-phase derived tank lifecycle", () => {
 
     await expectOk(["oracle-sanity", root]);
     await expectOk(["lock", root]);
+    return { root, parent, run, expectOk };
+  }
+
+  test("staged mesh phases spend the requested budget while reserving all later fixed geometry", async () => {
+    const runBudget = async (limit: number) => {
+      const { root, expectOk } = await registeredFixture(limit, 2);
+      const counts: number[] = [];
+      let total = 0;
+      let fixedReserve = 0;
+      for (const phase of ["hull", "turret", "gun", "running-gear", "tracks"]) {
+        const result = await derivePhaseSeed(root);
+        expect(result.phase).toBe(phase);
+        expect(result.status, JSON.stringify(result.tiers)).toBe("seed-passing");
+        const chosen = result.selected!;
+        counts.push(chosen.triangles);
+        total += chosen.triangles;
+        expect(chosen.composedTriangles).toBe(total);
+        expect(total + chosen.reservedTriangles!).toBeLessThanOrEqual(limit);
+        if (phase === "turret") fixedReserve = chosen.reservedTriangles!;
+        await expectOk(["gate", root]);
+        await expectOk(["lock", root]);
+      }
+      expect(fixedReserve).toBe(counts.slice(2).reduce((sum, value) => sum + value, 0));
+      const workspace = await resumeWorkspace(root);
+      const candidate = await verifyWorkspaceCandidateIdentity(workspace, await trustedGeneratedAuditOptions(workspace));
+      expect(snapshotScene(candidate.runtime.root).triangleCount).toBe(total);
+      expect(total).toBeGreaterThan(limit * 0.95);
+      await expectOk(["gate", root, "--global"]);
+      return counts;
+    };
+    const low = await runBudget(5600);
+    const mid = await runBudget(18000);
+    expect(low).toEqual([2712, 1388, 36, 616, 848]);
+    expect(mid).toEqual([10920, 5580, 36, 616, 848]);
+    expect(mid[0]!).toBeGreaterThan(low[0]!);
+    expect(mid[1]!).toBeGreaterThan(low[1]!);
+    expect(mid.slice(2)).toEqual(low.slice(2));
+  }, 180_000);
+
+  test("explicit quality caps remain binding and unbudgeted derivation retains the legacy ladder", async () => {
+    const ordinary = await registeredFixture();
+    const result = await derivePhaseSeed(ordinary.root);
+    expect(result.status).toBe("seed-passing");
+    expect(result.selected!.tier).toBe("componentwise-aggressive");
+    expect(result.tiers).toHaveLength(1);
+    const manifest = JSON.parse(await readFile(join(ordinary.root, result.manifest!), "utf8"));
+    expect(manifest.recipe.ladder.map((tier: { ratio: number }) => tier.ratio)).toEqual([0.02, 0.05, 0.12]);
+    expect(manifest.recipe.phaseBudget).toBeUndefined();
+    const budgeted = await registeredFixture(5600, 1);
+    const explicit = await derivePhaseSeed(budgeted.root, { quality: "aggressive" });
+    expect(explicit.status, JSON.stringify(explicit.tiers)).toBe("seed-passing");
+    expect(explicit.tiers).toHaveLength(1);
+    expect(explicit.selected).toMatchObject({ tier: "componentwise-aggressive", errorLimit: 0.05 });
+    expect(explicit.selected!.triangles).toBeLessThanOrEqual(Math.ceil(8760 * 0.02));
+  }, 45_000);
+
+  test("an infeasible reserve stays inspectable without allowing a phase lock", async () => {
+    const { root, run } = await registeredFixture(600);
+    const result = await derivePhaseSeed(root);
+    expect(result.status, JSON.stringify(result.tiers)).toBe("seed-diagnostic-overbudget");
+    expect(result.workorders?.[0]?.correction).toMatch(/reserved.*600 triangles/i);
+    expect(result.tiers.every(tier => tier.reservedTriangles! > 600 && !tier.withinComplexityBudget)).toBe(true);
+    const workspace = await resumeWorkspace(root);
+    const candidate = await verifyWorkspaceCandidateIdentity(workspace, await trustedGeneratedAuditOptions(workspace));
+    expect(snapshotScene(candidate.runtime.root).triangleCount).toBeGreaterThan(0);
+    expect((await run(["gate", root])).code).not.toBe(0);
+    expect((await run(["lock", root])).code).not.toBe(0);
+    expect((await resumeWorkspace(root)).state.activePhase).toBe("hull");
+  }, 45_000);
+
+  test("autonomous builder completion through every derivable phase to the review boundary", { timeout: 900_000 }, async () => {
+    const { root, parent, run, expectOk } = await registeredFixture();
 
     const resolver = createWorkspaceResolver(root);
     const statePath = resolver.layout.internal.state;
@@ -209,7 +285,10 @@ describe("synthetic multi-phase derived tank lifecycle", () => {
       const gunPosition = gunObject.geometry.getAttribute("position");
       const gunIndex = gunObject.geometry.index!;
       expect(Math.max(...Array.from(gunIndex.array))).toBeLessThan(gunPosition.count);
-      const gun = snapshotScene(candidate.root).components.gun!;
+      const snapshot = snapshotScene(candidate.root);
+      expect(snapshot.components["track-l"]!.representation.colors).toEqual([0x285982]);
+      expect(snapshot.components["track-r"]!.representation.colors).toEqual([0x6b7358]);
+      const gun = snapshot.components.gun!;
       expect(gun.triangleIndices.length).toBe(36);
       expect(gun.bounds.min.every(Number.isFinite)).toBe(true);
       expect(gun.bounds.max.every(Number.isFinite)).toBe(true);
